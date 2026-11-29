@@ -16,3 +16,5 @@ final_project_description.md
 CLAUDE.md
 *.pdf
 output/
+# 雲端資料庫連線字串含密碼，不上 git
+.env*

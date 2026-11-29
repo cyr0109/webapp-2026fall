@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "./api";
+import ConfirmDialog from "./ConfirmDialog";
 
 export default function Members() {
   const { group, groupId, me, run } = useOutletContext();
   const [invite, setInvite] = useState(null);
+  const [removing, setRemoving] = useState(null);
 
   const createInvite = () =>
     run(async () => {
@@ -17,11 +19,10 @@ export default function Members() {
       api(`/groups/${groupId}/members/${memberId}`, { method: "PATCH", body: { status } })
     );
 
-  function remove(member) {
-    // 移出後對方要重新被邀請才能回來，先確認
-    if (confirm(`確定要把 ${member.username} 移出群組嗎？\n對方將無法再看到這個群組，需要重新邀請。`)) {
-      setStatus(member.id, "removed");
-    }
+  function remove() {
+    const member = removing;
+    setRemoving(null);
+    setStatus(member.id, "removed");
   }
 
   return (
@@ -55,7 +56,7 @@ export default function Members() {
                     {m.status === "active" ? "停用" : "啟用"}
                   </button>
                   {group.i_am_admin && (
-                    <button className="quiet danger" onClick={() => remove(m)}>
+                    <button className="quiet danger" onClick={() => setRemoving(m)}>
                       移出群組
                     </button>
                   )}
@@ -86,6 +87,14 @@ export default function Members() {
         停用的成員不會出現在新項目中，既有未結款項仍照常計算。移出群組則會解除對方的存取權，
         但他記過的項目與分攤紀錄都會保留。
       </p>
+
+      {/* 移出後對方要重新被邀請才能回來，先確認 */}
+      {removing && (
+        <ConfirmDialog title="移出群組" onCancel={() => setRemoving(null)} onConfirm={remove}>
+          <p>確定要把 {removing.username} 移出群組嗎？</p>
+          <p>對方將無法再看到這個群組，需要重新邀請。</p>
+        </ConfirmDialog>
+      )}
     </section>
   );
 }

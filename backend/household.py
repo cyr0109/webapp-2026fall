@@ -3,13 +3,14 @@ from typing import Annotated, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth import current_user, get_db
 from group_access import get_group, require_active, require_admin, require_member
 from models import Availability, Chore, GarbageSchedule, Member, User, now
+from notifications import clear_garbage_reminders, signal_group
 
 router = APIRouter(prefix="/groups/{group_id}")
 DB = Annotated[Session, Depends(get_db)]
@@ -43,6 +44,7 @@ class GarbageScheduleIn(BaseModel):
 class GarbageScheduleOut(GarbageScheduleIn):
     id: int
     available_member_ids: list[int]
+    is_past: bool
 
 
 class ChoreIn(BaseModel):
@@ -94,6 +96,7 @@ def apply_values(row: GroupRow, body: BaseModel) -> None:
 def save(db: Session, row: GroupRow, body: BaseModel) -> GroupRow:
     apply_values(row, body)
     db.add(row)
+    signal_group(db, row.group_id)
     try:
         db.commit()
     except IntegrityError as exc:
@@ -142,10 +145,12 @@ def update_availability(group_id: int, row_id: int, body: AvailabilityIn, user: 
 @router.delete("/availabilities/{row_id}", status_code=204)
 def delete_availability(group_id: int, row_id: int, user: CurrentUser, db: DB):
     db.delete(own_availability(group_id, row_id, user, db))
+    signal_group(db, group_id)
     db.commit()
 
 
 def garbage_results(db: Session, group_id: int, row_id: int | None = None) -> list[GarbageScheduleOut]:
+    current_time = now()
     candidates = (
         select(Availability)
         .join(Member)
@@ -171,7 +176,8 @@ def garbage_results(db: Session, group_id: int, row_id: int | None = None) -> li
     for row, member_id in db.execute(query):
         if row.id not in results:
             results[row.id] = GarbageScheduleOut(
-                id=row.id, arrives_at=row.arrives_at, location=row.location, available_member_ids=[]
+                id=row.id, arrives_at=row.arrives_at, location=row.location,
+                available_member_ids=[], is_past=row.arrives_at <= current_time,
             )
         if member_id is not None:
             results[row.id].available_member_ids.append(member_id)
@@ -192,30 +198,98 @@ def create_garbage(group_id: int, body: GarbageScheduleIn, user: CurrentUser, db
 
 
 def save_garbage(db: Session, row: GarbageSchedule, body: GarbageScheduleIn) -> GarbageScheduleOut:
+    if row.id is not None and (row.arrives_at != body.arrives_at or row.location != body.location):
+        clear_garbage_reminders(db, row.id)
     apply_values(row, body)
     db.add(row)
     db.flush()
     result = garbage_results(db, row.group_id, row.id)[0]
+    signal_group(db, row.group_id)
     db.commit()
     return result
+
+
+def lock_garbage_assignments(db: Session, group_id: int) -> None:
+    # Serialize changes to a group's collection times and their associated chores.
+    db.execute(select(func.pg_advisory_xact_lock(36417302, group_id)))
+
+
+def scheduled_chore_ids(schedule: GarbageSchedule):
+    return select(Chore.id).where(
+        Chore.group_id == schedule.group_id,
+        Chore.garbage_schedule_id == schedule.id,
+        Chore.scheduled_at == schedule.arrives_at,
+    )
+
+
+def require_no_pending_garbage_chore(db: Session, schedule: GarbageSchedule) -> None:
+    pending = scheduled_chore_ids(schedule).where(Chore.completed_at.is_(None))
+    if db.scalar(pending.limit(1)) is not None:
+        raise HTTPException(409, "這個車班已有待完成的家務，請先取消指派")
 
 
 @router.put("/garbage-schedules/{row_id}", response_model=GarbageScheduleOut)
 def update_garbage(group_id: int, row_id: int, body: GarbageScheduleIn, user: CurrentUser, db: DB):
     require_member(group_id, user, db)
     require_admin(get_group(group_id, db), user)
-    return save_garbage(db, group_row(db, GarbageSchedule, group_id, row_id, lock=True), body)
+    lock_garbage_assignments(db, group_id)
+    row = group_row(db, GarbageSchedule, group_id, row_id, lock=True)
+    if body.arrives_at != row.arrives_at:
+        require_no_pending_garbage_chore(db, row)
+    return save_garbage(db, row, body)
 
 
 @router.delete("/garbage-schedules/{row_id}", status_code=204)
 def delete_garbage(group_id: int, row_id: int, user: CurrentUser, db: DB):
     require_member(group_id, user, db)
     require_admin(get_group(group_id, db), user)
-    db.delete(group_row(db, GarbageSchedule, group_id, row_id, lock=True))
+    lock_garbage_assignments(db, group_id)
+    row = group_row(db, GarbageSchedule, group_id, row_id, lock=True)
+    require_no_pending_garbage_chore(db, row)
+    db.delete(row)
+    signal_group(db, group_id)
     db.commit()
 
 
-def validate_chore(db: Session, group_id: int, body: ChoreIn) -> None:
+@router.post("/garbage-schedules/{row_id}/volunteer", response_model=ChoreOut, status_code=201)
+def volunteer_for_garbage(
+    group_id: int, row_id: int, body: GarbageScheduleIn, user: CurrentUser, db: DB
+):
+    me = require_member(group_id, user, db)
+    lock_garbage_assignments(db, group_id)
+    db.refresh(me, with_for_update=True)
+    require_active(me)
+    row = group_row(db, GarbageSchedule, group_id, row_id)
+    if row.arrives_at != body.arrives_at or row.location != body.location:
+        raise HTTPException(409, "車班時間或地點已變更，請確認後再承接")
+    if row.arrives_at <= now():
+        raise HTTPException(409, "這個車班時間已過")
+    if db.scalar(scheduled_chore_ids(row).limit(1)) is not None:
+        raise HTTPException(409, "這個車班已有成員負責")
+    if garbage_results(db, group_id, row.id)[0].available_member_ids:
+        raise HTTPException(409, "這個車班已有成員登記空檔，請使用指派倒垃圾")
+    chore = ChoreIn(
+        title="倒垃圾", scheduled_at=row.arrives_at, assigned_member_id=me.id, garbage_schedule_id=row.id
+    )
+    return save(db, Chore(group_id=group_id, created_by_member_id=me.id), chore)
+
+
+@router.delete("/garbage-schedules/{row_id}/volunteer/{chore_id}", status_code=204)
+def cancel_garbage_volunteer(group_id: int, row_id: int, chore_id: int, user: CurrentUser, db: DB):
+    me = require_member(group_id, user, db)
+    lock_garbage_assignments(db, group_id)
+    schedule = group_row(db, GarbageSchedule, group_id, row_id)
+    chore = group_row(db, Chore, group_id, chore_id, lock=True)
+    if chore.assigned_member_id != me.id or chore.created_by_member_id != me.id:
+        raise HTTPException(403, "只能取消自己承接的家務")
+    if chore.completed_at or chore.garbage_schedule_id != row_id or chore.scheduled_at != schedule.arrives_at:
+        raise HTTPException(409, "家務已完成或已變更，請重新確認")
+    db.delete(chore)
+    signal_group(db, group_id)
+    db.commit()
+
+
+def validate_chore_members(db: Session, group_id: int, body: ChoreIn) -> None:
     member_ids = set(body.rotation_member_ids or [body.assigned_member_id])
     active_ids = set(db.scalars(
         select(Member.id).where(
@@ -224,8 +298,19 @@ def validate_chore(db: Session, group_id: int, body: ChoreIn) -> None:
     ))
     if active_ids != member_ids:
         raise HTTPException(400, "只能指派給同群組且啟用中的成員")
-    if body.garbage_schedule_id is not None:
-        group_row(db, GarbageSchedule, group_id, body.garbage_schedule_id)
+
+
+def validate_chore_schedule(db: Session, group_id: int, body: ChoreIn, row: Chore | None = None) -> None:
+    if body.garbage_schedule_id is None:
+        return
+    schedule = group_row(db, GarbageSchedule, group_id, body.garbage_schedule_id)
+    if body.scheduled_at != schedule.arrives_at:
+        return
+    if row and row.garbage_schedule_id == schedule.id and row.scheduled_at == schedule.arrives_at:
+        # Let existing chores be edited in place, including data from before this check.
+        return
+    if db.scalar(scheduled_chore_ids(schedule).limit(1)) is not None:
+        raise HTTPException(409, "這個車班已有成員負責")
 
 
 @router.get("/chores", response_model=list[ChoreOut])
@@ -240,12 +325,19 @@ def list_chores(group_id: int, user: CurrentUser, db: DB):
 def create_chore(group_id: int, body: ChoreIn, user: CurrentUser, db: DB):
     me = require_member(group_id, user, db)
     require_active(me)
-    validate_chore(db, group_id, body)
+    if body.garbage_schedule_id is not None:
+        lock_garbage_assignments(db, group_id)
+    validate_chore_members(db, group_id, body)
+    validate_chore_schedule(db, group_id, body)
     return save(db, Chore(group_id=group_id, created_by_member_id=me.id), body)
 
 
-def manageable_chore(group_id: int, row_id: int, user: User, db: Session) -> Chore:
+def manageable_chore(
+    group_id: int, row_id: int, user: User, db: Session, *, lock_assignments: bool = False
+) -> Chore:
     me = require_member(group_id, user, db)
+    if lock_assignments:
+        lock_garbage_assignments(db, group_id)
     row = group_row(db, Chore, group_id, row_id, lock=True)
     if row.created_by_member_id != me.id:
         require_admin(get_group(group_id, db), user)
@@ -254,7 +346,7 @@ def manageable_chore(group_id: int, row_id: int, user: User, db: Session) -> Cho
 
 @router.put("/chores/{row_id}", response_model=ChoreOut)
 def update_chore(group_id: int, row_id: int, body: ChoreIn, user: CurrentUser, db: DB):
-    row = manageable_chore(group_id, row_id, user, db)
+    row = manageable_chore(group_id, row_id, user, db, lock_assignments=body.garbage_schedule_id is not None)
     if "rotation_member_ids" not in body.model_fields_set:
         body.rotation_member_ids = row.rotation_member_ids
     if row.completed_at is not None:
@@ -262,18 +354,18 @@ def update_chore(group_id: int, row_id: int, body: ChoreIn, user: CurrentUser, d
             raise HTTPException(409, "已完成的家務不能改派")
         if body.rotation_member_ids != row.rotation_member_ids:
             raise HTTPException(409, "請從待完成的家務調整輪值")
-        if body.garbage_schedule_id is not None:
-            group_row(db, GarbageSchedule, group_id, body.garbage_schedule_id)
     else:
         if body.rotation_member_ids is not None and body.assigned_member_id not in body.rotation_member_ids:
             raise HTTPException(400, "當次受指派者必須在輪值名單中")
-        validate_chore(db, group_id, body)
+        validate_chore_members(db, group_id, body)
+    validate_chore_schedule(db, group_id, body, row)
     return save(db, row, body)
 
 
 @router.delete("/chores/{row_id}", status_code=204)
 def delete_chore(group_id: int, row_id: int, user: CurrentUser, db: DB):
     db.delete(manageable_chore(group_id, row_id, user, db))
+    signal_group(db, group_id)
     db.commit()
 
 
