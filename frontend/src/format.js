@@ -17,6 +17,15 @@ export function taipeiStamp(iso) {
   return taipeiDateTime.format(new Date(iso));
 }
 
+const taipeiDay = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit",
+});
+
+/** 台北的今天（offsetDays=1 為明天），格式 2026-11-29，可直接和 due_on 比較。 */
+export function taipeiDate(offsetDays = 0) {
+  return taipeiDay.format(new Date(Date.now() + offsetDays * 86_400_000));
+}
+
 /** 舊版結算 API 回傳不含時區的 UTC 時間。 */
 export function settlementStamp(iso) {
   const hasZone = /(?:Z|[+-]\d\d:\d\d)$/i.test(iso);

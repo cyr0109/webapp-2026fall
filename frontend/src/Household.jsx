@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "./api";
+import ConfirmDialog from "./ConfirmDialog";
 import { taipeiStamp } from "./format";
 
 const toInput = (iso) => iso ? taipeiStamp(iso).replace(" ", "T") : "";
@@ -79,7 +80,8 @@ function ChoreForm({ row, members, schedules, ...actions }) {
     .filter((id) => members.some((member) => member.id === id && member.status === "active")));
   const choices = members.filter((member) => member.status === "active");
   const slot = schedules.find((schedule) => schedule.id === linked);
-  const available = slot && toInput(slot.arrives_at) === scheduled ? slot.available_member_ids : [];
+  const followsCollectionTime = slot && toInput(slot.arrives_at) === scheduled;
+  const available = followsCollectionTime ? slot.available_member_ids : [];
   const rotationReady = !weekly || Boolean(row.completed_at) ||
     (rotation.length >= 2 && rotation.includes(Number(assigned)));
   if (row.completed_at && !choices.some((member) => member.id === assigned)) {
@@ -89,7 +91,9 @@ function ChoreForm({ row, members, schedules, ...actions }) {
   return (
     <EntryForm {...actions} title={row.id ? "編輯家務" : "指派家務"} canSave={rotationReady}
       encode={() => ({
-        title: title.trim(), scheduled_at: toISO(scheduled), assigned_member_id: Number(assigned),
+        title: title.trim(),
+        scheduled_at: followsCollectionTime ? slot.arrives_at : toISO(scheduled),
+        assigned_member_id: Number(assigned),
         garbage_schedule_id: linked || null,
         rotation_member_ids: row.completed_at ? row.rotation_member_ids : weekly ? rotation : null,
       })}>
@@ -175,11 +179,14 @@ function RowActions({ onEdit, onDelete, children }) {
 }
 
 export default function Household() {
-  const { groupId, group, me, nameOf } = useOutletContext();
+  const { groupId, group, me, nameOf, inbox } = useOutletContext();
   const base = `/groups/${groupId}`;
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [editing, setEditing] = useState(null);
+  const [changingAssignment, setChangingAssignment] = useState(false);
+  const [confirming, setConfirming] = useState(null);
+  const availabilitySection = useRef(null);
   const active = group.members.some((member) => member.id === me && member.status === "active");
 
   const load = useCallback(async () => {
@@ -188,6 +195,7 @@ export default function Household() {
     return Object.fromEntries(keys.map((key, index) => [key, rows[index]]));
   }, [base]);
 
+  // inbox 每次經 SSE 更新都會換新物件：其他室友改了空檔或車班時，這頁跟著重新載入。
   useEffect(() => {
     let disposed = false;
     load().then((rows) => {
@@ -196,7 +204,7 @@ export default function Household() {
       if (!disposed) setError(err.message);
     });
     return () => { disposed = true; };
-  }, [load]);
+  }, [load, inbox]);
 
   async function mutate(path, method, body) {
     setError("");
@@ -206,6 +214,7 @@ export default function Household() {
       setData(await load());
     } catch (err) {
       setError(err.message);
+      if (err.status === 409) await load().then(setData).catch(() => {});
     }
   }
 
@@ -222,7 +231,34 @@ export default function Household() {
   }
 
   function remove(kind, row) {
-    if (window.confirm("確定刪除這筆資料？")) mutate(`${kind}/${row.id}`, "DELETE");
+    setConfirming({
+      title: "確認刪除", message: "確定刪除這筆資料？",
+      action: () => mutate(`${kind}/${row.id}`, "DELETE"),
+    });
+  }
+
+  function changeAssignment(row, assignment) {
+    setConfirming({
+      title: assignment ? "取消承接" : "承接倒垃圾",
+      message: assignment
+        ? "要取消承接，讓其他室友可以安排這個車班嗎？"
+        : `確定承接 ${taipeiStamp(row.arrives_at)} 在${row.location}的倒垃圾家務？`,
+      action: () => saveAssignment(row, assignment),
+    });
+  }
+
+  async function saveAssignment(row, assignment) {
+    const path = `garbage-schedules/${row.id}/volunteer`;
+    setChangingAssignment(true);
+    try {
+      if (assignment) {
+        await mutate(`${path}/${assignment.id}`, "DELETE");
+      } else {
+        await mutate(path, "POST", { arrives_at: row.arrives_at, location: row.location });
+      }
+    } finally {
+      setChangingAssignment(false);
+    }
   }
 
   if (!data) return <p className={error ? "notice" : "empty"}>{error || "載入中"}</p>;
@@ -230,7 +266,7 @@ export default function Household() {
 
   return (
     <>
-      <section className="block">
+      <section className="block" ref={availabilitySection}>
         <div className="block-head">
           <h2 className="block-title">空檔</h2>
           {active && <button onClick={() => edit("availabilities")}>新增空檔</button>}
@@ -261,24 +297,57 @@ export default function Household() {
         {form("garbage-schedules", GarbageForm)}
         {schedules.length === 0 && <p className="empty">尚無垃圾車時間。</p>}
         <ul className="rows">
-          {schedules.map((row) => (
-            <li className="row" key={row.id}>
-              <div className="row-main">
-                <span className="row-title">{row.location}</span>
-                <span className="row-meta">{taipeiStamp(row.arrives_at)}</span>
-                <span className="row-meta">
-                  {row.available_member_ids.length > 0 ? `可到場：${row.available_member_ids.map(nameOf).join("、")}` : "目前無成員有空"}
-                </span>
-              </div>
-              <RowActions onEdit={group.i_am_admin ? () => edit("garbage-schedules", row) : null}
-                onDelete={group.i_am_admin ? () => remove("garbage-schedules", row) : null}>
-                {active && <button className="quiet" onClick={() => edit("chores", {
-                  title: "倒垃圾", scheduled_at: row.arrives_at, garbage_schedule_id: row.id,
-                  assigned_member_id: row.available_member_ids[0],
-                })}>指派倒垃圾</button>}
-              </RowActions>
-            </li>
-          ))}
+          {schedules.map((row) => {
+            const assignment = data.chores.find((chore) => chore.garbage_schedule_id === row.id &&
+              Date.parse(chore.scheduled_at) === Date.parse(row.arrives_at));
+            const pending = assignment && !assignment.completed_at;
+            const canCancel = pending && assignment.created_by_member_id === me && assignment.assigned_member_id === me;
+            const canArrange = active && !assignment && !row.is_past;
+            const hasCandidates = row.available_member_ids.length > 0;
+            // MS2 F8：沒有任何人有空的車班標紅，由室友協調換班。
+            const uncovered = !assignment && !row.is_past && !hasCandidates;
+            let status = "待協調 · 目前無成員有空，請補登空檔、承接或協調換班";
+            if (assignment?.completed_at) {
+              status = `已完成：${nameOf(assignment.assigned_member_id)}`;
+            } else if (pending) {
+              const assigneeActive = group.members.some((member) =>
+                member.id === assignment.assigned_member_id && member.status === "active");
+              status = assigneeActive ? `已安排：${nameOf(assignment.assigned_member_id)}` : "負責成員已停用或移出，請重新指派";
+            } else if (row.is_past) {
+              status = "車班已過 · 未安排";
+            } else if (hasCandidates) {
+              status = `可到場：${row.available_member_ids.map(nameOf).join("、")}`;
+            }
+
+            return (
+              <li className={uncovered ? "row uncovered" : "row"} key={row.id}>
+                <div className="row-main">
+                  <span className="row-title">{row.location}</span>
+                  <span className="row-meta">{taipeiStamp(row.arrives_at)}</span>
+                  <span className={uncovered ? "row-meta uncovered-status" : "row-meta"}>{status}</span>
+                </div>
+                <RowActions onEdit={group.i_am_admin ? () => edit("garbage-schedules", row) : null}
+                  onDelete={group.i_am_admin && !pending ? () => remove("garbage-schedules", row) : null}>
+                  {canArrange && hasCandidates && <button className="quiet" onClick={() => edit("chores", {
+                    title: "倒垃圾", scheduled_at: row.arrives_at, garbage_schedule_id: row.id,
+                    assigned_member_id: row.available_member_ids[0],
+                  })}>指派倒垃圾</button>}
+                  {canArrange && !hasCandidates && (
+                    <>
+                      <button className="quiet" onClick={() => {
+                        edit("availabilities", { starts_at: row.arrives_at });
+                        availabilitySection.current?.scrollIntoView({ block: "start" });
+                      }}>補登空檔</button>
+                      <button className="quiet" disabled={changingAssignment}
+                        onClick={() => changeAssignment(row)}>我可以倒垃圾</button>
+                    </>
+                  )}
+                  {canCancel && <button className="quiet" disabled={changingAssignment}
+                    onClick={() => changeAssignment(row, assignment)}>取消承接</button>}
+                </RowActions>
+              </li>
+            );
+          })}
         </ul>
       </section>
       <section className="block">
@@ -313,6 +382,16 @@ export default function Household() {
         </ul>
       </section>
       {error && <p className="notice household-error" role="alert">{error}</p>}
+      {confirming && (
+        <ConfirmDialog title={confirming.title} onCancel={() => setConfirming(null)}
+          onConfirm={() => {
+            const { action } = confirming;
+            setConfirming(null);
+            action();
+          }}>
+          <p>{confirming.message}</p>
+        </ConfirmDialog>
+      )}
     </>
   );
 }

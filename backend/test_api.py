@@ -4,7 +4,9 @@
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from threading import Barrier
 
 os.environ["DATABASE_URL"] = os.getenv(
     "TEST_DATABASE_URL", "postgresql+psycopg://postgres@127.0.0.1:5432/housemate_test"
@@ -147,8 +149,19 @@ def verify_milestone_3() -> None:
     assert arrival.status_code == 201, arrival.text
     assert arrival.json()["available_member_ids"] == [mate]
     arrival_id = arrival.json()["id"]
+    def uncovered_notices(headers, schedule_id):
+        return [n for n in client.get(inbox, headers=headers).json()["items"]
+                if n["event_type"] == "garbage_uncovered" and n["garbage_schedule_id"] == schedule_id]
+
+    # 有人趕得上的車班不發「沒人有空」的提醒。
+    assert uncovered_notices(roommate, arrival_id) == []
     assert client.put(f"{garbage}/{arrival_id}", json={**schedule, "arrives_at": slot["ends_at"]},
                       headers=admin).json()["available_member_ids"] == []
+    # 沒人有空：全體啟用成員各收到一則，重讀不重發。
+    for _ in range(2):
+        for headers in (admin, roommate, third):
+            [notice] = uncovered_notices(headers, arrival_id)
+            assert "巷口" in notice["summary"] and "沒有室友有空" in notice["summary"]
     assert client.delete(f"{availability}/{ids[0]}", headers=roommate).status_code == 204
 
     chores = f"{root}/chores"
@@ -161,6 +174,8 @@ def verify_milestone_3() -> None:
     client.patch(f"{root}/members/{mate}", json={"status": "active"}, headers=admin)
     task = client.post(chores, json=chore, headers=admin)
     assert task.status_code == 201, task.text
+    # 指派之後車班有人負責，提醒收回。
+    assert uncovered_notices(roommate, arrival_id) == []
     task_url = f"{chores}/{task.json()['id']}"
     assert client.put(task_url, json=chore, headers=roommate).status_code == 403
     assert client.put(task_url, json=chore, headers=admin).status_code == 200
@@ -171,6 +186,68 @@ def verify_milestone_3() -> None:
     [saved] = client.get(chores, headers=roommate).json()
     assert saved["completed_at"] == completed and saved["garbage_schedule_id"] is None
     assert client.delete(task_url, headers=admin).status_code == 204
+
+    # When nobody has registered availability, an active member can volunteer once per truck.
+    arrival_time = now() + timedelta(days=30)
+    uncovered = {"arrives_at": arrival_time.isoformat(), "location": "待協調車班"}
+    arrival = client.post(garbage, json=uncovered, headers=admin)
+    assert arrival.status_code == 201, arrival.text
+    assert not arrival.json()["is_past"] and arrival.json()["available_member_ids"] == []
+    schedule_url = f"{garbage}/{arrival.json()['id']}"
+    volunteer = f"{schedule_url}/volunteer"
+    open_id = arrival.json()["id"]
+    assert len(uncovered_notices(roommate, open_id)) == 1
+    assert client.get(inbox, headers=outsider).status_code == 404
+    # 改了地點，舊提醒內容不對，換成新的一則。
+    moved = client.put(schedule_url, json={**uncovered, "location": "新巷口"}, headers=admin)
+    assert moved.status_code == 200, moved.text
+    [notice] = uncovered_notices(roommate, open_id)
+    assert "新巷口" in notice["summary"]
+    assert client.put(schedule_url, json=uncovered, headers=admin).status_code == 200
+    assert client.post(volunteer, json=uncovered, headers=outsider).status_code == 404
+    assert client.post(volunteer, json={**uncovered, "location": "舊地點"}, headers=roommate).status_code == 409
+    assert client.patch(f"{root}/members/{mate}", json={"status": "deactivated"}, headers=admin).status_code == 200
+    assert client.post(volunteer, json=uncovered, headers=roommate).status_code == 403
+    assert client.patch(f"{root}/members/{mate}", json={"status": "active"}, headers=admin).status_code == 200
+
+    simultaneous = Barrier(2)
+
+    def volunteer_at_once(headers):
+        simultaneous.wait(timeout=5)
+        return client.post(volunteer, json=uncovered, headers=headers)
+
+    accounts = {mate: roommate, third_member: third}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(volunteer_at_once, accounts.values()))
+    assert sorted(result.status_code for result in results) == [201, 409]
+    assert uncovered_notices(roommate, open_id) == [] and uncovered_notices(admin, open_id) == []
+    [assignment] = client.get(chores, headers=admin).json()
+    assignee = assignment["assigned_member_id"]
+    other = next(member_id for member_id in accounts if member_id != assignee)
+    cancel = f"{volunteer}/{assignment['id']}"
+    assert client.delete(cancel, headers=accounts[other]).status_code == 403
+    assert client.delete(schedule_url, headers=admin).status_code == 409
+    assert client.post(chores, json={**chore, "scheduled_at": uncovered["arrives_at"],
+                                   "garbage_schedule_id": arrival.json()["id"]}, headers=admin).status_code == 409
+    assert client.delete(cancel, headers=accounts[assignee]).status_code == 204
+    # 取消承接後又變成沒人負責，再通知一次。
+    assert len(uncovered_notices(third, open_id)) == 1
+
+    available = client.post(availability, json={"starts_at": uncovered["arrives_at"],
+                            "ends_at": (arrival_time + timedelta(hours=1)).isoformat()}, headers=roommate)
+    assert available.status_code == 201, available.text
+    assert client.post(volunteer, json=uncovered, headers=third).status_code == 409
+    assert client.delete(f"{availability}/{available.json()['id']}", headers=roommate).status_code == 204
+    second_volunteer = client.post(volunteer, json=uncovered, headers=accounts[other])
+    assert second_volunteer.status_code == 201, second_volunteer.text
+    second_id = second_volunteer.json()["id"]
+    assert client.patch(f"{chores}/{second_id}/complete", headers=accounts[other]).status_code == 200
+    assert client.delete(f"{volunteer}/{second_id}", headers=accounts[other]).status_code == 409
+    assert client.delete(f"{chores}/{second_id}", headers=accounts[other]).status_code == 204
+    past = {**uncovered, "arrives_at": (now() - timedelta(hours=1)).isoformat()}
+    assert client.put(schedule_url, json=past, headers=admin).json()["is_past"]
+    assert client.post(volunteer, json=past, headers=roommate).status_code == 409
+    assert client.delete(schedule_url, headers=admin).status_code == 204
 
     # Weekly chores advance once per completion and skip inactive members.
     first_time = now() + timedelta(days=1)
@@ -398,12 +475,39 @@ def main() -> None:
     assert client.delete(f"/groups/{gid}/settlements/{s['id']}", headers=amy).status_code == 409
 
     # --- 只有管理員能把人移出群組 ---
+    # 移出前就存在、仍在 7 天內的連結（例如 ben 當初加入用的那種）
+    old_link = client.post(f"/groups/{gid}/invites", headers=amy).json()["token"]
+    assert client.post(f"/invites/{old_link}/join", headers=cindy).status_code == 200
     assert client.patch(
         f"/groups/{gid}/members/{amy_mid}", json={"status": "removed"}, headers=ben
     ).status_code == 403
     assert client.patch(
         f"/groups/{gid}/members/{ben_mid}", json={"status": "removed"}, headers=amy
     ).status_code == 200
+    assert client.get(f"/groups/{gid}", headers=ben).status_code == 404, "移出後看不到群組"
+
+    # 一般成員不能把被移出的人改回來，否則等於繞過「移出只限管理員」
+    for status in ("active", "deactivated"):
+        assert client.patch(
+            f"/groups/{gid}/members/{ben_mid}", json={"status": status}, headers=cindy
+        ).status_code == 403
+    # 被移出的人也不能拿移出前的舊連結自己回來
+    assert client.post(f"/invites/{old_link}/join", headers=ben).status_code == 403
+    assert client.get(f"/groups/{gid}", headers=ben).status_code == 404, "仍然看不到群組"
+
+    # 停用的人用舊連結回來不受影響（停用／啟用本來就任何人都可以）
+    cindy_mid = client.get(f"/groups/{gid}", headers=cindy).json()["my_member_id"]
+    assert client.patch(
+        f"/groups/{gid}/members/{cindy_mid}", json={"status": "deactivated"}, headers=amy
+    ).status_code == 200
+    rejoined = client.post(f"/invites/{old_link}/join", headers=cindy).json()
+    assert [m["status"] for m in rejoined["members"] if m["id"] == cindy_mid] == ["active"]
+
+    # 移出之後重新邀請，才能回到群組，舊紀錄沿用同一個成員身分
+    new_link = client.post(f"/groups/{gid}/invites", headers=cindy).json()["token"]
+    back = client.post(f"/invites/{new_link}/join", headers=ben)
+    assert back.status_code == 200, back.text
+    assert back.json()["my_member_id"] == ben_mid
 
     print("test_api.py 全部檢查通過")
 

@@ -61,6 +61,8 @@ class Member(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     status: Mapped[str] = mapped_column(String(20), default="active")
     joined_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    # 最近一次被移出的時間（不帶時區的 UTC）。只有之後才產生的邀請連結能讓他重新加入。
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     group: Mapped["Group"] = relationship(back_populates="members")
     user: Mapped["User"] = relationship(back_populates="memberships")
@@ -167,6 +169,10 @@ class Notification(Base):
             "recipient_member_id", "expense_id", "reminder_due_on", unique=True,
         ),
         Index("uq_notification_transfer_reminder", "transfer_id", unique=True),
+        Index(
+            "uq_notification_garbage_uncovered",
+            "recipient_member_id", "garbage_schedule_id", unique=True,
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -183,6 +189,10 @@ class Notification(Base):
     )
     transfer_id: Mapped[int | None] = mapped_column(
         ForeignKey("settlement_transfers.id", ondelete="CASCADE"), nullable=True
+    )
+    # 沒有任何室友趕得上的垃圾車班；車班刪除時通知一併刪除。
+    garbage_schedule_id: Mapped[int | None] = mapped_column(
+        ForeignKey("garbage_schedules.id", ondelete="CASCADE"), nullable=True
     )
     is_read: Mapped[bool] = mapped_column(default=False)
     reminder_due_on: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -297,6 +307,20 @@ def init_db() -> None:
         conn.execute(text("""
             CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_transfer_reminder
             ON notifications (transfer_id)
+        """))
+        if "removed_at" not in {column["name"] for column in inspect(conn).get_columns("members")}:
+            conn.execute(text("ALTER TABLE members ADD COLUMN removed_at TIMESTAMP"))
+            # 舊資料不知道何時移出，視為現在移出：既有的連結都不能再用，之後新產生的才行。
+            conn.execute(text("""
+                UPDATE members SET removed_at = (now() AT TIME ZONE 'UTC') WHERE status = 'removed'
+            """))
+        conn.execute(text("""
+            ALTER TABLE notifications ADD COLUMN IF NOT EXISTS garbage_schedule_id INTEGER
+                REFERENCES garbage_schedules (id) ON DELETE CASCADE
+        """))
+        conn.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_garbage_uncovered
+            ON notifications (recipient_member_id, garbage_schedule_id)
         """))
         install_inbox_trigger(conn)
 

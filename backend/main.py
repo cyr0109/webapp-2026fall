@@ -15,7 +15,7 @@ from inbox_stream import inbox_lifespan
 from models import (
     Expense, ExpenseShare, Group, Invite, Member, Settlement, SettlementTransfer, User, init_db, now,
 )
-from notifications import notify, router as notification_router, signal_inbox
+from notifications import notify, router as notification_router, signal_group, signal_inbox
 from split import equal_shares, pairwise_debts, validate_shares
 
 INVITE_TTL = timedelta(days=7)
@@ -238,19 +238,22 @@ def set_member_status(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    """停用 / 復用任何人都可以；移出群組限管理員。"""
+    """停用 / 復用任何人都可以；移出群組、以及讓已移出的人回到群組，限管理員。"""
     group = get_group(group_id, db)
     require_member(group_id, user, db)
     target = db.get(Member, member_id)
     if target is None or target.group_id != group_id:
         raise HTTPException(404, "找不到這個成員")
-    if body.status == "removed":
+    if body.status == "removed" or target.status == "removed":
         require_admin(group, user)
-        if target.user_id == group.created_by_user_id:
-            raise HTTPException(400, "管理員不能把自己移出群組")
+    if body.status == "removed" and target.user_id == group.created_by_user_id:
+        raise HTTPException(400, "管理員不能把自己移出群組")
+    if body.status == "removed" and target.status != "removed":
+        target.removed_at = utcnow_naive()
     target.status = body.status
-    if body.status == "removed":
-        signal_inbox(db, group_id, target.id)
+    signal_inbox(db, group_id, target.id)
+    # 停用或啟用會改變誰趕得上垃圾車，讓其他成員重新整理。
+    signal_group(db, group_id)
     db.commit()
     return group_detail(group_id, user, db)
 
@@ -282,18 +285,28 @@ def create_invite(
 
 @app.post("/invites/{token}/join", response_model=GroupOut)
 def join_by_invite(token: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    """用邀請連結加入。已是成員就直接回群組；被停用或移出的人會恢復為正常成員。"""
+    """用邀請連結加入。已是成員就直接回群組；停用的人會恢復為正常成員。
+
+    被移出的人只能用移出之後才產生的連結回來，否則拿當初加入用的舊連結就能
+    自己撤銷移出，等於繞過「移出只限管理員」。
+    """
     invite = db.scalar(select(Invite).where(Invite.token == token))
     if invite is None:
         raise HTTPException(404, "邀請連結無效")
     if invite.expires_at < utcnow_naive():
         raise HTTPException(410, "邀請連結已過期，請向室友要新的連結")
     member = db.scalar(
-        select(Member).where(Member.group_id == invite.group_id, Member.user_id == user.id)
+        select(Member)
+        .where(Member.group_id == invite.group_id, Member.user_id == user.id)
+        .with_for_update()
     )
     if member is None:
         db.add(Member(group_id=invite.group_id, user_id=user.id))
     else:
+        # expires_at 由 utcnow_naive() + INVITE_TTL 寫入，可以精確推回產生時間。
+        issued_at = invite.expires_at - INVITE_TTL
+        if member.status == "removed" and (member.removed_at is None or issued_at <= member.removed_at):
+            raise HTTPException(403, "你已被移出這個群組，請向室友要一個新的邀請連結")
         member.status = "active"
     db.commit()
     return group_detail(invite.group_id, user, db)
