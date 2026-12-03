@@ -1,5 +1,10 @@
 from datetime import timedelta
-from typing import Annotated, TypeVar
+from typing import Dict, List, Optional, Type, TypeVar
+
+try:
+    from typing import Annotated
+except ImportError:  # Python 3.8 fallback
+    from typing_extensions import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
@@ -9,8 +14,12 @@ from sqlalchemy.orm import Session
 
 from auth import current_user, get_db
 from group_access import get_group, require_active, require_admin, require_member
-from models import Availability, Chore, GarbageSchedule, Member, User, now
-from notifications import clear_garbage_reminders, signal_group
+from inbox_stream import TAIPEI
+from line_bot import QueuedLinePush, dispatch_notification_ids, send_line_pushes
+from models import Availability, Chore, GarbageSchedule, Group, Member, User, now
+from notifications import (
+    clear_garbage_reminders, create_garbage_reminders, pop_queued_notification_ids, signal_group,
+)
 
 router = APIRouter(prefix="/groups/{group_id}")
 DB = Annotated[Session, Depends(get_db)]
@@ -43,7 +52,7 @@ class GarbageScheduleIn(BaseModel):
 
 class GarbageScheduleOut(GarbageScheduleIn):
     id: int
-    available_member_ids: list[int]
+    available_member_ids: List[int]
     is_past: bool
 
 
@@ -51,8 +60,8 @@ class ChoreIn(BaseModel):
     title: Label
     scheduled_at: AwareDatetime
     assigned_member_id: int
-    garbage_schedule_id: int | None = None
-    rotation_member_ids: list[int] | None = None
+    garbage_schedule_id: Optional[int] = None
+    rotation_member_ids: Optional[List[int]] = None
 
     @model_validator(mode="after")
     def validate_rotation(self):
@@ -72,14 +81,14 @@ class ChoreOut(BaseModel):
     title: str
     scheduled_at: AwareDatetime
     assigned_member_id: int
-    garbage_schedule_id: int | None
-    rotation_member_ids: list[int] | None
+    garbage_schedule_id: Optional[int]
+    rotation_member_ids: Optional[List[int]]
     created_by_member_id: int
-    completed_at: AwareDatetime | None
+    completed_at: Optional[AwareDatetime]
 
 
 def group_row(
-    db: Session, model: type[GroupRow], group_id: int, row_id: int, *, lock: bool = False
+    db: Session, model: Type[GroupRow], group_id: int, row_id: int, *, lock: bool = False
 ) -> GroupRow:
     query = select(model).where(model.id == row_id, model.group_id == group_id)
     row = db.scalar(query.with_for_update() if lock else query)
@@ -107,7 +116,7 @@ def save(db: Session, row: GroupRow, body: BaseModel) -> GroupRow:
     return row
 
 
-@router.get("/availabilities", response_model=list[AvailabilityOut])
+@router.get("/availabilities", response_model=List[AvailabilityOut])
 def list_availabilities(group_id: int, user: CurrentUser, db: DB):
     require_member(group_id, user, db)
     return db.scalars(
@@ -149,7 +158,7 @@ def delete_availability(group_id: int, row_id: int, user: CurrentUser, db: DB):
     db.commit()
 
 
-def garbage_results(db: Session, group_id: int, row_id: int | None = None) -> list[GarbageScheduleOut]:
+def garbage_results(db: Session, group_id: int, row_id: Optional[int] = None) -> List[GarbageScheduleOut]:
     current_time = now()
     candidates = (
         select(Availability)
@@ -172,7 +181,7 @@ def garbage_results(db: Session, group_id: int, row_id: int | None = None) -> li
     )
     if row_id is not None:
         query = query.where(GarbageSchedule.id == row_id)
-    results: dict[int, GarbageScheduleOut] = {}
+    results: Dict[int, GarbageScheduleOut] = {}
     for row, member_id in db.execute(query):
         if row.id not in results:
             results[row.id] = GarbageScheduleOut(
@@ -184,7 +193,7 @@ def garbage_results(db: Session, group_id: int, row_id: int | None = None) -> li
     return list(results.values())
 
 
-@router.get("/garbage-schedules", response_model=list[GarbageScheduleOut])
+@router.get("/garbage-schedules", response_model=List[GarbageScheduleOut])
 def list_garbage(group_id: int, user: CurrentUser, db: DB):
     require_member(group_id, user, db)
     return garbage_results(db, group_id)
@@ -271,7 +280,29 @@ def volunteer_for_garbage(
     chore = ChoreIn(
         title="倒垃圾", scheduled_at=row.arrives_at, assigned_member_id=me.id, garbage_schedule_id=row.id
     )
-    return save(db, Chore(group_id=group_id, created_by_member_id=me.id), chore)
+    clear_garbage_reminders(db, row.id)
+    saved = save(db, Chore(group_id=group_id, created_by_member_id=me.id), chore)
+    group = get_group(group_id, db)
+    teammates = db.scalars(
+        select(Member.user_id).where(
+            Member.group_id == group_id,
+            Member.status == "active",
+            Member.id != me.id,
+        )
+    ).all()
+    if teammates:
+        when = row.arrives_at.astimezone(TAIPEI)
+        msg = f"【HouseMate｜{group.name}】\n{user.username} 已承接 {when:%m/%d %H:%M} {row.location} 的垃圾車，車班已安排。"
+        send_line_pushes([
+            QueuedLinePush(
+                user_id=uid,
+                dedupe_key=f"garbage_volunteer:{saved.id}:{uid}",
+                event_type="garbage_volunteered",
+                text=msg,
+            )
+            for uid in teammates
+        ])
+    return saved
 
 
 @router.delete("/garbage-schedules/{row_id}/volunteer/{chore_id}", status_code=204)
@@ -285,8 +316,16 @@ def cancel_garbage_volunteer(group_id: int, row_id: int, chore_id: int, user: Cu
     if chore.completed_at or chore.garbage_schedule_id != row_id or chore.scheduled_at != schedule.arrives_at:
         raise HTTPException(409, "家務已完成或已變更，請重新確認")
     db.delete(chore)
+    db.flush()
+    active_members = db.scalars(
+        select(Member).where(Member.group_id == group_id, Member.status == "active").order_by(Member.id)
+    ).all()
+    for member in active_members:
+        create_garbage_reminders(db, member)
+    notif_ids = pop_queued_notification_ids(db)
     signal_group(db, group_id)
     db.commit()
+    dispatch_notification_ids(notif_ids)
 
 
 def validate_chore_members(db: Session, group_id: int, body: ChoreIn) -> None:
@@ -300,7 +339,7 @@ def validate_chore_members(db: Session, group_id: int, body: ChoreIn) -> None:
         raise HTTPException(400, "只能指派給同群組且啟用中的成員")
 
 
-def validate_chore_schedule(db: Session, group_id: int, body: ChoreIn, row: Chore | None = None) -> None:
+def validate_chore_schedule(db: Session, group_id: int, body: ChoreIn, row: Optional[Chore] = None) -> None:
     if body.garbage_schedule_id is None:
         return
     schedule = group_row(db, GarbageSchedule, group_id, body.garbage_schedule_id)
@@ -313,7 +352,7 @@ def validate_chore_schedule(db: Session, group_id: int, body: ChoreIn, row: Chor
         raise HTTPException(409, "這個車班已有成員負責")
 
 
-@router.get("/chores", response_model=list[ChoreOut])
+@router.get("/chores", response_model=List[ChoreOut])
 def list_chores(group_id: int, user: CurrentUser, db: DB):
     require_member(group_id, user, db)
     return db.scalars(

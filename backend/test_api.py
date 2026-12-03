@@ -3,6 +3,10 @@
 跑法：./.venv/bin/python test_api.py
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -12,15 +16,16 @@ os.environ["DATABASE_URL"] = os.getenv(
     "TEST_DATABASE_URL", "postgresql+psycopg://postgres@127.0.0.1:5432/housemate_test"
 )
 
+import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from main import app  # noqa: E402
-from models import Base, engine, now  # noqa: E402
+from models import Base, init_db, migration_engine, now  # noqa: E402
 from notifications import TAIPEI  # noqa: E402
 
 # 每次從空資料庫開始
-Base.metadata.drop_all(engine)
-Base.metadata.create_all(engine)
+Base.metadata.drop_all(migration_engine)
+init_db()
 
 client = TestClient(app)
 
@@ -131,7 +136,8 @@ def verify_milestone_3() -> None:
 
     # Two overlapping slots yield one matching member. Start is inclusive and end is exclusive.
     availability = f"{root}/availabilities"
-    slot = {"starts_at": "2026-12-01T18:00:00+08:00", "ends_at": "2026-12-01T19:00:00+08:00"}
+    slot_start = (now().astimezone(TAIPEI) + timedelta(days=7)).replace(hour=18, minute=0, second=0, microsecond=0)
+    slot = {"starts_at": slot_start.isoformat(), "ends_at": (slot_start + timedelta(hours=1)).isoformat()}
     assert client.post(availability, json={**slot, "ends_at": slot["starts_at"]}, headers=roommate).status_code == 422
     ids = []
     for _ in range(2):
@@ -270,14 +276,14 @@ def verify_milestone_3() -> None:
     first, second = client.get(chores, headers=roommate).json()
     assert first["completed_at"] and second["completed_at"] is None
     assert second["assigned_member_id"] == payer
-    assert datetime.fromisoformat(second["scheduled_at"]) == first_time + timedelta(weeks=1)
+    assert datetime.fromisoformat(second["scheduled_at"].replace("Z", "+00:00")) == first_time + timedelta(weeks=1)
     assert second["garbage_schedule_id"] is None
     assert client.patch(member_url, json={"status": "active"}, headers=admin).status_code == 200
     second_url = f"{chores}/{second['id']}"
     assert client.patch(f"{second_url}/complete", headers=admin).status_code == 200
     third_task = client.get(chores, headers=roommate).json()[-1]
     assert third_task["assigned_member_id"] == mate
-    assert datetime.fromisoformat(third_task["scheduled_at"]) == first_time + timedelta(weeks=2)
+    assert datetime.fromisoformat(third_task["scheduled_at"].replace("Z", "+00:00")) == first_time + timedelta(weeks=2)
     third_url = f"{chores}/{third_task['id']}"
     stop = {**rotation, "scheduled_at": third_task["scheduled_at"], "rotation_member_ids": None}
     assert client.put(third_url, json=stop, headers=admin).json()["rotation_member_ids"] is None
@@ -512,6 +518,219 @@ def main() -> None:
     print("test_api.py 全部檢查通過")
 
 
+def verify_milestone_4() -> None:
+    # 1. Root health check & CORS preflight for Vercel deployment
+    assert client.get("/").json() == {"status": "ok", "service": "HouseMate"}
+    preflight = client.options(
+        "/auth/login",
+        headers={
+            "Origin": "https://housemate-app.vercel.app",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == "https://housemate-app.vercel.app"
+
+    # 2. SSE query-token fallback auth check (for cross-origin EventSource)
+    u1 = auth("ms4alice")
+    u2 = auth("ms4bob")
+    u2_token = u2["Authorization"].split(" ", 1)[1]
+    g = client.post("/groups", json={"name": "MS4 測試家"}, headers=u1).json()
+    gid = g["id"]
+    u1_mid = g["my_member_id"]
+    inv = client.post(f"/groups/{gid}/invites", headers=u1).json()["token"]
+    u2_mid = client.post(f"/invites/{inv}/join", headers=u2).json()["my_member_id"]
+    # Invalid query token -> 401; valid query token for non-member -> 404 (token accepted cleanly)
+    outsider = auth("ms4outsider")
+    outsider_token = outsider["Authorization"].split(" ", 1)[1]
+    assert client.get(f"/groups/{gid}/notifications/events?token=bad-jwt").status_code == 401
+    assert client.get(f"/groups/{gid}/notifications/events?token={outsider_token}").status_code == 404
+
+    # 3. LINE binding, webhook signature, and deduplicated push flow (mocking httpx.post)
+    orig_secret = os.environ.get("LINE_CHANNEL_SECRET")
+    orig_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    orig_cron = os.environ.get("CRON_SECRET")
+    orig_post = httpx.post
+    sent_calls = []
+
+    class FakeResp:
+        status_code = 200
+        text = "{}"
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        sent_calls.append({"url": url, "json": json, "headers": headers})
+        return FakeResp()
+
+    secret = "test-line-channel-secret"
+    os.environ["LINE_CHANNEL_SECRET"] = secret
+    os.environ["LINE_CHANNEL_ACCESS_TOKEN"] = "test-line-access-token"
+    os.environ["CRON_SECRET"] = "test-cron-secret"
+    httpx.post = fake_post
+
+    def sign(raw: bytes) -> str:
+        return base64.b64encode(hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).digest()).decode("ascii")
+
+    try:
+        # Initial status
+        st = client.get("/line/status", headers=u2).json()
+        assert st["bound"] is False and st["active_code"] is None
+
+        # Generate bind code
+        code_res = client.post("/line/bind-code", headers=u2)
+        assert code_res.status_code == 200, code_res.text
+        bind_code = code_res.json()["code"]
+        assert bind_code.startswith("BIND-")
+
+        # Reject invalid webhook signature
+        bad_payload = json.dumps({"events": []}).encode("utf-8")
+        assert client.post("/line/webhook", content=bad_payload, headers={"X-Line-Signature": "invalid"}).status_code == 401
+
+        # Follow event replies welcome
+        follow_body = json.dumps({
+            "events": [{"type": "follow", "replyToken": "rt-follow", "source": {"type": "user", "userId": "U_BOB_LINE"}}]
+        }).encode("utf-8")
+        assert client.post(
+            "/line/webhook",
+            content=follow_body,
+            headers={"X-Line-Signature": sign(follow_body), "Content-Type": "application/json"},
+        ).status_code == 200
+        assert any(c["url"].endswith("/reply") and "綁定碼" in c["json"]["messages"][0]["text"] for c in sent_calls)
+
+        # Bind code message binds Bob's account
+        sent_calls.clear()
+        msg_body = json.dumps({
+            "events": [{
+                "type": "message",
+                "replyToken": "rt-bind",
+                "source": {"type": "user", "userId": "U_BOB_LINE"},
+                "message": {"type": "text", "text": f"  {bind_code.lower()}  "},
+            }]
+        }).encode("utf-8")
+        assert client.post(
+            "/line/webhook",
+            content=msg_body,
+            headers={"X-Line-Signature": sign(msg_body), "Content-Type": "application/json"},
+        ).status_code == 200
+        assert client.get("/line/status", headers=u2).json()["bound"] is True
+        assert any(c["url"].endswith("/reply") and "綁定成功" in c["json"]["messages"][0]["text"] for c in sent_calls)
+
+        # Reusing same bind code must fail gracefully
+        sent_calls.clear()
+        assert client.post(
+            "/line/webhook",
+            content=msg_body,
+            headers={"X-Line-Signature": sign(msg_body), "Content-Type": "application/json"},
+        ).status_code == 200
+        assert any(c["url"].endswith("/reply") and "無效或已過期" in c["json"]["messages"][0]["text"] for c in sent_calls)
+
+        # Creating expense due tomorrow pushes expense_created once to Bob
+        sent_calls.clear()
+        today = now().astimezone(TAIPEI).date()
+        exp = client.post(
+            f"/groups/{gid}/expenses",
+            json={
+                "payer_member_id": u1_mid,
+                "amount": 400,
+                "description": "MS4 LINE 推播水電費",
+                "spent_on": str(today),
+                "due_on": str(today + timedelta(days=1)),
+                "participant_member_ids": [u1_mid, u2_mid],
+            },
+            headers=u1,
+        )
+        assert exp.status_code == 200, exp.text
+        pushes = [c for c in sent_calls if c["url"].endswith("/push")]
+        assert len(pushes) == 1 and pushes[0]["json"]["to"] == "U_BOB_LINE"
+        assert "MS4 LINE 推播水電費" in pushes[0]["json"]["messages"][0]["text"]
+
+        # Opening inbox generates expense_due once; calling inbox + cron dispatch again must NOT duplicate
+        sent_calls.clear()
+        assert client.get(f"/groups/{gid}/notifications", headers=u2).status_code == 200
+        due_pushes = [c for c in sent_calls if c["url"].endswith("/push")]
+        assert len(due_pushes) == 1 and "繳款期限" in due_pushes[0]["json"]["messages"][0]["text"]
+
+        sent_calls.clear()
+        assert client.get(f"/groups/{gid}/notifications", headers=u2).status_code == 200
+        assert client.post("/line/reminders/dispatch", headers={"X-Cron-Secret": "test-cron-secret"}).status_code == 200
+        assert [c for c in sent_calls if c["url"].endswith("/push")] == []
+
+        # Settlement pushes settlement_created once, and cron/inbox pushes transfer_due once
+        sent_calls.clear()
+        s = client.post(f"/groups/{gid}/settlements", json={"expense_ids": [exp.json()["id"]]}, headers=u1)
+        assert s.status_code == 200, s.text
+        settle_pushes = [c for c in sent_calls if c["url"].endswith("/push")]
+        assert len(settle_pushes) == 1 and "結算了 1 筆支出" in settle_pushes[0]["json"]["messages"][0]["text"]
+
+        sent_calls.clear()
+        dispatch_res = client.post("/line/reminders/dispatch", headers={"X-Cron-Secret": "test-cron-secret"})
+        assert dispatch_res.status_code == 200
+        transfer_pushes = [c for c in sent_calls if c["url"].endswith("/push")]
+        assert len(transfer_pushes) == 1 and "NT$ 200" in transfer_pushes[0]["json"]["messages"][0]["text"]
+
+        # Uncovered garbage schedule + volunteer + cancel volunteer LINE pushes
+        sent_calls.clear()
+        future_time = now() + timedelta(days=5)
+        truck = client.post(
+            f"/groups/{gid}/garbage-schedules",
+            json={"arrives_at": future_time.isoformat(), "location": "MS4 巷口"},
+            headers=u1,
+        )
+        assert truck.status_code == 201, truck.text
+        assert client.post("/line/reminders/dispatch", headers={"X-Cron-Secret": "test-cron-secret"}).status_code == 200
+        assert any("MS4 巷口" in c["json"]["messages"][0]["text"] for c in sent_calls if c["url"].endswith("/push"))
+
+        # Alice volunteers -> Bob gets volunteered push; Alice cancels -> Bob gets uncovered push
+        sent_calls.clear()
+        vol = client.post(
+            f"/groups/{gid}/garbage-schedules/{truck.json()['id']}/volunteer",
+            json={"arrives_at": future_time.isoformat(), "location": "MS4 巷口"},
+            headers=u1,
+        )
+        assert vol.status_code == 201, vol.text
+        vol_pushes = [c for c in sent_calls if c["url"].endswith("/push")]
+        assert len(vol_pushes) == 1 and "已承接" in vol_pushes[0]["json"]["messages"][0]["text"]
+
+        sent_calls.clear()
+        assert client.delete(
+            f"/groups/{gid}/garbage-schedules/{truck.json()['id']}/volunteer/{vol.json()['id']}",
+            headers=u1,
+        ).status_code == 204
+        cancel_pushes = [c for c in sent_calls if c["url"].endswith("/push")]
+        assert len(cancel_pushes) == 1 and "沒有室友有空" in cancel_pushes[0]["json"]["messages"][0]["text"]
+
+        # Unbind stops future LINE pushes
+        assert client.delete("/line/binding", headers=u2).json()["bound"] is False
+        sent_calls.clear()
+        client.post(
+            f"/groups/{gid}/expenses",
+            json={
+                "payer_member_id": u1_mid,
+                "amount": 100,
+                "description": "解綁後不應推播",
+                "spent_on": str(today),
+                "participant_member_ids": [u1_mid, u2_mid],
+            },
+            headers=u1,
+        )
+        assert [c for c in sent_calls if c["url"].endswith("/push")] == []
+        assert u2_token  # keep variable referenced cleanly
+    finally:
+        httpx.post = orig_post
+        for key, val in (
+            ("LINE_CHANNEL_SECRET", orig_secret),
+            ("LINE_CHANNEL_ACCESS_TOKEN", orig_token),
+            ("CRON_SECRET", orig_cron),
+        ):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+
+    print("MS4 部署相容性、LINE 綁定、Webhook 與推播去重檢查通過")
+
+
 if __name__ == "__main__":
     main()
     verify_milestone_3()
+    verify_milestone_4()

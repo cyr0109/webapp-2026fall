@@ -1,5 +1,7 @@
 from datetime import date, datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from typing import List, Optional, Set
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel
@@ -10,6 +12,7 @@ from sqlalchemy.orm import Session
 from auth import bearer, current_user, get_db
 from group_access import require_member
 from inbox_stream import TAIPEI
+from line_bot import dispatch_notification_ids
 from models import (
     Availability, Chore, Expense, ExpenseShare, GarbageSchedule, Group, Member, Notification,
     SessionLocal, Settlement, SettlementTransfer, User, now,
@@ -20,20 +23,29 @@ GARBAGE_UNCOVERED = "garbage_uncovered"
 router = APIRouter(prefix="/groups/{group_id}/notifications")
 
 
+def queue_notification_ids(db: Session, notif_ids: List[int]) -> None:
+    if notif_ids:
+        db.info.setdefault("_line_notif_ids", []).extend(notif_ids)
+
+
+def pop_queued_notification_ids(db: Session) -> List[int]:
+    return db.info.pop("_line_notif_ids", [])
+
+
 class NotificationOut(BaseModel):
     id: int
     event_type: str
     summary: str
-    expense_id: int | None
-    settlement_id: int | None
-    transfer_id: int | None
-    garbage_schedule_id: int | None
+    expense_id: Optional[int]
+    settlement_id: Optional[int]
+    transfer_id: Optional[int]
+    garbage_schedule_id: Optional[int]
     is_read: bool
     created_at: datetime
 
 
 class InboxOut(BaseModel):
-    items: list[NotificationOut]
+    items: List[NotificationOut]
     unread_count: int
 
 
@@ -53,17 +65,21 @@ def signal_group(db: Session, group_id: int) -> None:
 
 
 def notify(
-    db: Session, actor: Member, recipients: set[int], event_type: str, summary: str,
-    *, expense_id: int | None = None, settlement_id: int | None = None,
+    db: Session, actor: Member, recipients: Set[int], event_type: str, summary: str,
+    *, expense_id: Optional[int] = None, settlement_id: Optional[int] = None,
 ) -> None:
-    db.add_all(
+    items = [
         Notification(
             group_id=actor.group_id, recipient_member_id=member_id, actor_member_id=actor.id,
             event_type=event_type, summary=summary, expense_id=expense_id,
             settlement_id=settlement_id,
         )
         for member_id in sorted(recipients - {actor.id})
-    )
+    ]
+    if items:
+        db.add_all(items)
+        db.flush()
+        queue_notification_ids(db, [item.id for item in items])
     if actor.id in recipients:
         signal_inbox(db, actor.group_id, actor.id)
 
@@ -95,11 +111,12 @@ def create_expense_reminders(db: Session, member: Member, cutoff: date) -> None:
         )
         for expense, amount in eligible
     ]
-    db.execute(
+    inserted = db.scalars(
         insert(Notification).values(rows).on_conflict_do_nothing(
             index_elements=["recipient_member_id", "expense_id", "reminder_due_on"]
-        )
-    )
+        ).returning(Notification.id)
+    ).all()
+    queue_notification_ids(db, list(inserted))
 
 
 def create_transfer_reminders(db: Session, member: Member, cutoff: date) -> None:
@@ -139,7 +156,12 @@ def create_transfer_reminders(db: Session, member: Member, cutoff: date) -> None
         )
         for transfer, recipient in transfers
     ]
-    db.execute(insert(Notification).values(rows).on_conflict_do_nothing(index_elements=["transfer_id"]))
+    inserted = db.scalars(
+        insert(Notification).values(rows).on_conflict_do_nothing(
+            index_elements=["transfer_id"]
+        ).returning(Notification.id)
+    ).all()
+    queue_notification_ids(db, list(inserted))
 
 
 def uncovered_condition():
@@ -210,11 +232,12 @@ def create_garbage_reminders(db: Session, member: Member) -> None:
         )
         for schedule in schedules
     ]
-    db.execute(
+    inserted = db.scalars(
         insert(Notification).values(rows).on_conflict_do_nothing(
             index_elements=["recipient_member_id", "garbage_schedule_id"]
-        )
-    )
+        ).returning(Notification.id)
+    ).all()
+    queue_notification_ids(db, list(inserted))
 
 
 def clear_garbage_reminders(db: Session, schedule_id: int) -> None:
@@ -251,7 +274,9 @@ def inbox(
     response.headers["Cache-Control"] = "private, no-store"
     member = require_member(group_id, user, db)
     create_due_reminders(db, member, now().astimezone(TAIPEI).date())
+    notif_ids = pop_queued_notification_ids(db)
     db.commit()
+    dispatch_notification_ids(notif_ids)
     rows = db.scalars(
         select(Notification)
         .where(Notification.group_id == group_id, Notification.recipient_member_id == member.id)
@@ -263,8 +288,11 @@ def inbox(
 @router.get("/events", response_class=StreamingResponse)
 def inbox_events(
     group_id: int, request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
+    token: Optional[str] = Query(default=None),
 ):
+    if credentials is None and token:
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
     # Release the DB session before keeping the HTTP connection open.
     with SessionLocal() as db:
         user = current_user(credentials, db)

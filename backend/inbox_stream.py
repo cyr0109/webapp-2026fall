@@ -7,24 +7,35 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, time, timedelta
 from threading import Event
-from zoneinfo import ZoneInfo
+from typing import Dict, Set, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python 3.8 fallback
+    from backports.zoneinfo import ZoneInfo
 
 import psycopg
 from fastapi import FastAPI
 
-from models import engine, now
+from models import migration_engine, now
 
 TAIPEI = ZoneInfo("Asia/Taipei")
-Slot = tuple[int, int]  # (group_id, member_id)
+Slot = Tuple[int, int]  # (group_id, member_id)
 logger = logging.getLogger(__name__)
+
+
+async def _to_thread(fn, *args):
+    if hasattr(asyncio, "to_thread"):
+        return await asyncio.to_thread(fn, *args)
+    return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
 
 
 class InboxStream:
     def __init__(self) -> None:
-        self.subscribers: dict[Slot, set[asyncio.Queue[None]]] = defaultdict(set)
+        self.subscribers: Dict[Slot, Set[asyncio.Queue]] = defaultdict(set)
 
     @staticmethod
-    def wake(waiters: set[asyncio.Queue[None]]) -> None:
+    def wake(waiters: Set[asyncio.Queue]) -> None:
         for queue in waiters:
             # One pending refresh can cover any number of committed changes.
             if not queue.full():
@@ -40,8 +51,8 @@ class InboxStream:
             self.wake(waiters)
 
     def listen(self, loop: asyncio.AbstractEventLoop, stop: Event) -> None:
-        # A single blocking LISTEN connection works with both Unix and Windows event loops.
-        args, kwargs = engine.dialect.create_connect_args(engine.url)
+        # LISTEN 需要直連端點（Neon pooled 連線不支援長駐 LISTEN）。
+        args, kwargs = migration_engine.dialect.create_connect_args(migration_engine.url)
         kwargs.setdefault("connect_timeout", 5)
         kwargs["autocommit"] = True
         while not stop.is_set():
@@ -67,7 +78,7 @@ class InboxStream:
 
     async def events(self, group_id: int, member_id: int):
         key = (group_id, member_id)
-        queue: asyncio.Queue[None] = asyncio.Queue(maxsize=1)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1)
         self.subscribers[key].add(queue)
         refresh = "event: inbox\ndata: {}\n\n"
         try:
@@ -100,7 +111,7 @@ async def inbox_lifespan(app: FastAPI):
     app.state.inbox_stream = InboxStream()
     stop = Event()
     task = asyncio.create_task(
-        asyncio.to_thread(app.state.inbox_stream.listen, asyncio.get_running_loop(), stop)
+        _to_thread(app.state.inbox_stream.listen, asyncio.get_running_loop(), stop)
     )
     try:
         yield

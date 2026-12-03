@@ -3,7 +3,7 @@
 import os
 import secrets
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,10 +15,13 @@ from auth import create_token, current_user, get_db, hash_password, verify_passw
 from group_access import get_group, require_admin, require_member
 from household import router as household_router
 from inbox_stream import inbox_lifespan
+from line_bot import dispatch_notification_ids, router as line_router
 from models import (
     Expense, ExpenseShare, Group, Invite, Member, Settlement, SettlementTransfer, User, init_db, now,
 )
-from notifications import notify, router as notification_router, signal_group, signal_inbox
+from notifications import (
+    notify, pop_queued_notification_ids, router as notification_router, signal_group, signal_inbox,
+)
 from split import equal_shares, pairwise_debts, validate_shares
 
 INVITE_TTL = timedelta(days=7)
@@ -44,9 +47,17 @@ class _StripApiPrefixMiddleware:
 app = FastAPI(title="HouseMate", lifespan=inbox_lifespan)
 app.include_router(household_router)
 app.include_router(notification_router)
+app.include_router(line_router)
 app.add_middleware(_StripApiPrefixMiddleware)
 _cors_env = os.getenv("CORS_ORIGINS", "").strip()
-if _cors_env:
+if _cors_env == "*":
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+elif _cors_env:
     _cors_origins = [o.strip().rstrip("/") for o in _cors_env.split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
@@ -107,7 +118,7 @@ class ExpenseIn(BaseModel):
     amount: int = Field(gt=0)
     description: str = Field(min_length=1, max_length=200)
     spent_on: date
-    due_on: date | None = None
+    due_on: Optional[date] = None
     # 二選一：給 participant_member_ids 就平分，給 shares 就用自訂金額
     participant_member_ids: Optional[List[int]] = None
     shares: Optional[Dict[int, int]] = None
@@ -381,7 +392,9 @@ def create_expense(
         db, me, {mid for mid, amount in shares.items() if amount > 0}, "expense_created",
         f"{user.username} 新增支出「{expense.description}」。", expense_id=expense.id,
     )
+    notif_ids = pop_queued_notification_ids(db)
     db.commit()
+    dispatch_notification_ids(notif_ids)
     return to_expense_out(expense)
 
 
@@ -508,7 +521,7 @@ def create_settlement(
     db.add(settlement)
     db.flush()
     debts = debts_for(list(expenses))
-    due_dates: dict[tuple[int, int], date] = {}
+    due_dates: Dict[Tuple[int, int], date] = {}
     for expense in expenses:
         if expense.due_on is None:
             continue
@@ -533,7 +546,9 @@ def create_settlement(
         "settlement_created", f"{user.username} 結算了 {len(expenses)} 筆支出，請查看轉帳清單。",
         settlement_id=settlement.id,
     )
+    notif_ids = pop_queued_notification_ids(db)
     db.commit()
+    dispatch_notification_ids(notif_ids)
     return to_settlement_out(settlement)
 
 

@@ -31,6 +31,8 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
     memberships: Mapped[List["Member"]] = relationship(back_populates="user")
+    line_user_id: Mapped[Optional[str]] = mapped_column(String(64), unique=True, nullable=True, index=True)
+    line_bound_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 class Group(Base):
@@ -65,7 +67,7 @@ class Member(Base):
     status: Mapped[str] = mapped_column(String(20), default="active")
     joined_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     # 最近一次被移出的時間（不帶時區的 UTC）。只有之後才產生的邀請連結能讓他重新加入。
-    removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    removed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     group: Mapped["Group"] = relationship(back_populates="members")
     user: Mapped["User"] = relationship(back_populates="memberships")
@@ -112,7 +114,7 @@ class SettlementTransfer(Base):
     from_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     to_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     amount: Mapped[int] = mapped_column(Integer)
-    due_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    due_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     # 結算只算出「該付」；收款人確認收到才算真的付了
     paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
@@ -190,15 +192,15 @@ class Notification(Base):
     settlement_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("settlements.id", ondelete="CASCADE"), nullable=True
     )
-    transfer_id: Mapped[int | None] = mapped_column(
+    transfer_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("settlement_transfers.id", ondelete="CASCADE"), nullable=True
     )
     # 沒有任何室友趕得上的垃圾車班；車班刪除時通知一併刪除。
-    garbage_schedule_id: Mapped[int | None] = mapped_column(
+    garbage_schedule_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("garbage_schedules.id", ondelete="CASCADE"), nullable=True
     )
     is_read: Mapped[bool] = mapped_column(default=False)
-    reminder_due_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    reminder_due_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
@@ -231,11 +233,37 @@ class Chore(Base):
     scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_by_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     assigned_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
-    garbage_schedule_id: Mapped[int | None] = mapped_column(
+    garbage_schedule_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("garbage_schedules.id", ondelete="SET NULL"), nullable=True
     )
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    rotation_member_ids: Mapped[list[int] | None] = mapped_column(ARRAY(Integer), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    rotation_member_ids: Mapped[Optional[List[int]]] = mapped_column(ARRAY(Integer), nullable=True)
+
+
+class LineBindCode(Base):
+    """一次性 LINE 帳號綁定碼，預設 10 分鐘內有效。"""
+
+    __tablename__ = "line_bind_codes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    code: Mapped[str] = mapped_column(String(20), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class LinePushLog(Base):
+    """LINE 推播去重紀錄，避免同一筆通知或提醒重複推送。"""
+
+    __tablename__ = "line_push_logs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    dedupe_key: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    event_type: Mapped[str] = mapped_column(String(40))
+    summary: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
 def _load_env_file(path: Path) -> None:
@@ -257,7 +285,10 @@ def _load_env_file(path: Path) -> None:
             os.environ.setdefault(key, val)
 
 
-_ROOT_DIR = Path(__file__).resolve().parent.parent
+_BACKEND_DIR = Path(__file__).resolve().parent
+_ROOT_DIR = _BACKEND_DIR.parent
+_load_env_file(_BACKEND_DIR / ".env")
+_load_env_file(_BACKEND_DIR / ".env.local")
 _load_env_file(_ROOT_DIR / ".env")
 _load_env_file(_ROOT_DIR / ".env.local")
 
@@ -387,6 +418,9 @@ def init_db() -> None:
             CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_garbage_uncovered
             ON notifications (recipient_member_id, garbage_schedule_id)
         """))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS line_user_id VARCHAR(64)"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS line_bound_at TIMESTAMP"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_line_user_id ON users (line_user_id)"))
         install_inbox_trigger(conn)
 
 
