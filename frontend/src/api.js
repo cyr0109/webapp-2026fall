@@ -1,5 +1,8 @@
 // 同源路徑，由 Vite 的 proxy 轉給後端（設定在 vite.config.js）。
-const BASE = "/api";
+// 若有設定 VITE_API_BASE_URL（例如部署到 Vercel 時指向 Render 後端），就用它；
+// 沒設定時（本機開發）維持原本的 "/api"，走 Vite proxy。
+const RAW_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
+const BASE = RAW_BASE.replace(/\/+$/, "");
 
 export function getToken() {
   return localStorage.getItem("token");
