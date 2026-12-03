@@ -1,9 +1,12 @@
 """HouseMate API。"""
 
+import os
 import secrets
 from datetime import date, datetime, timedelta, timezone
+from typing import Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,9 +19,31 @@ from models import (
 INVITE_TTL = timedelta(days=7)
 from split import equal_shares, pairwise_debts, validate_shares
 
-# 前端透過 Vite 的 proxy 以同源方式呼叫（見 frontend/vite.config.js），所以不需要 CORS。
+# 本機前端透過 Vite proxy 同源呼叫；部署到 Vercel 跨網域呼叫後端時需開啟 CORS。
+# 若有設定 CORS_ORIGINS（逗號分隔），則只允許指定網域；未設定時預設允許 Vercel 與本機網域。
 app = FastAPI(title="HouseMate")
+_cors_env = os.getenv("CORS_ORIGINS", "").strip()
+if _cors_env:
+    _cors_origins = [o.strip().rstrip("/") for o in _cors_env.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^https://.*\.vercel\.app$|^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 init_db()
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "service": "HouseMate"}
 
 
 # ---------- 請求 / 回應格式 ----------
@@ -51,7 +76,7 @@ class GroupOut(BaseModel):
     name: str
     my_member_id: int
     i_am_admin: bool
-    members: list[MemberOut]
+    members: List[MemberOut]
 
 
 class ExpenseIn(BaseModel):
@@ -60,8 +85,8 @@ class ExpenseIn(BaseModel):
     description: str = Field(min_length=1, max_length=200)
     spent_on: date
     # 二選一：給 participant_member_ids 就平分，給 shares 就用自訂金額
-    participant_member_ids: list[int] | None = None
-    shares: dict[int, int] | None = None
+    participant_member_ids: Optional[List[int]] = None
+    shares: Optional[Dict[int, int]] = None
 
 
 class ExpenseOut(BaseModel):
@@ -70,8 +95,8 @@ class ExpenseOut(BaseModel):
     amount: int
     description: str
     spent_on: date
-    shares: dict[int, int]
-    settlement_id: int | None
+    shares: Dict[int, int]
+    settlement_id: Optional[int]
     is_settled: bool
 
 
@@ -82,20 +107,20 @@ class DebtOut(BaseModel):
 
 
 class SettlementIn(BaseModel):
-    expense_ids: list[int] = Field(min_length=1)
+    expense_ids: List[int] = Field(min_length=1)
 
 
 class TransferOut(DebtOut):
     id: int
-    paid_at: str | None
+    paid_at: Optional[str]
 
 
 class SettlementOut(BaseModel):
     id: int
     initiated_by_member_id: int
     created_at: str
-    expense_ids: list[int]
-    transfers: list[TransferOut]
+    expense_ids: List[int]
+    transfers: List[TransferOut]
 
 
 class MemberStatusIn(BaseModel):
@@ -146,7 +171,7 @@ def to_expense_out(e: Expense) -> ExpenseOut:
     )
 
 
-def resolve_shares(body: ExpenseIn, group_id: int, db: Session) -> dict[int, int]:
+def resolve_shares(body: ExpenseIn, group_id: int, db: Session) -> Dict[int, int]:
     """把請求換算成 {member_id: 分攤額}，並確認每個人都真的在這個群組、還沒停用。"""
     if (body.participant_member_ids is None) == (body.shares is None):
         raise HTTPException(400, "participant_member_ids 與 shares 請擇一提供")
@@ -209,7 +234,7 @@ def create_group(
     return group_detail(group.id, user, db)
 
 
-@app.get("/groups", response_model=list[GroupOut])
+@app.get("/groups", response_model=List[GroupOut])
 def list_groups(user: User = Depends(current_user), db: Session = Depends(get_db)):
     ids = db.scalars(
         select(Member.group_id).where(Member.user_id == user.id, Member.status != "removed")
@@ -336,10 +361,10 @@ def create_expense(
     return to_expense_out(expense)
 
 
-@app.get("/groups/{group_id}/expenses", response_model=list[ExpenseOut])
+@app.get("/groups/{group_id}/expenses", response_model=List[ExpenseOut])
 def list_expenses(
     group_id: int,
-    settled: bool | None = None,
+    settled: Optional[bool] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
@@ -401,7 +426,7 @@ def delete_expense(
 
 # ---------- 欠款 ----------
 
-def debts_for(expenses: list[Expense]) -> list[DebtOut]:
+def debts_for(expenses: List[Expense]) -> List[DebtOut]:
     rows = [
         {"payer_id": e.payer_member_id, "shares": {s.member_id: s.amount for s in e.shares}}
         for e in expenses
@@ -412,7 +437,7 @@ def debts_for(expenses: list[Expense]) -> list[DebtOut]:
     ]
 
 
-@app.get("/groups/{group_id}/balance", response_model=list[DebtOut])
+@app.get("/groups/{group_id}/balance", response_model=List[DebtOut])
 def balance(group_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """只算未結的支出：誰欠誰多少。"""
     require_member(group_id, user, db)
@@ -506,7 +531,7 @@ def confirm_paid(
     return to_settlement_out(t.settlement)
 
 
-@app.get("/groups/{group_id}/settlements", response_model=list[SettlementOut])
+@app.get("/groups/{group_id}/settlements", response_model=List[SettlementOut])
 def list_settlements(
     group_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)
 ):

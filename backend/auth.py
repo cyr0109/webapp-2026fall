@@ -2,6 +2,7 @@
 
 import os
 from datetime import timedelta
+from typing import Optional
 
 import bcrypt
 import jwt
@@ -36,13 +37,14 @@ def verify_password(password: str, password_hash: str) -> bool:
 
 
 def create_token(user_id: int) -> str:
-    return jwt.encode(
+    token = jwt.encode(
         {"sub": str(user_id), "exp": now() + TOKEN_TTL}, SECRET_KEY, algorithm=ALGORITHM
     )
+    return token.decode() if isinstance(token, bytes) else token
 
 
 def current_user(
-    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
     db: Session = Depends(get_db),
 ) -> User:
     unauthorized = HTTPException(

@@ -11,14 +11,14 @@ from datetime import date
 from auth import hash_password
 from models import (
     Base, Expense, ExpenseShare, Group, Member, Settlement, SettlementTransfer, User,
-    SessionLocal, engine,
+    SessionLocal, migration_engine,
 )
 from split import equal_shares, pairwise_debts
 
 
 def main() -> None:
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    Base.metadata.drop_all(migration_engine)
+    Base.metadata.create_all(migration_engine)
     db = SessionLocal()
 
     users = {}

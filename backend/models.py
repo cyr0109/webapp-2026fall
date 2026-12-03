@@ -2,6 +2,9 @@
 
 import os
 from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import List, Optional
+from urllib.parse import urlparse
 
 from sqlalchemy import (
     Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine,
@@ -25,7 +28,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
-    memberships: Mapped[list["Member"]] = relationship(back_populates="user")
+    memberships: Mapped[List["Member"]] = relationship(back_populates="user")
 
 
 class Group(Base):
@@ -37,7 +40,7 @@ class Group(Base):
     created_by_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
-    members: Mapped[list["Member"]] = relationship(
+    members: Mapped[List["Member"]] = relationship(
         back_populates="group", cascade="all, delete-orphan"
     )
 
@@ -87,10 +90,10 @@ class Settlement(Base):
     initiated_by_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
-    transfers: Mapped[list["SettlementTransfer"]] = relationship(
+    transfers: Mapped[List["SettlementTransfer"]] = relationship(
         back_populates="settlement", cascade="all, delete-orphan"
     )
-    expenses: Mapped[list["Expense"]] = relationship(back_populates="settlement")
+    expenses: Mapped[List["Expense"]] = relationship(back_populates="settlement")
 
 
 class SettlementTransfer(Base):
@@ -106,7 +109,7 @@ class SettlementTransfer(Base):
     to_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     amount: Mapped[int] = mapped_column(Integer)
     # 結算只算出「該付」；收款人確認收到才算真的付了
-    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     settlement: Mapped["Settlement"] = relationship(back_populates="transfers")
 
@@ -122,17 +125,17 @@ class Expense(Base):
     amount: Mapped[int] = mapped_column(Integer)
     description: Mapped[str] = mapped_column(String(200))
     spent_on: Mapped[date] = mapped_column(Date)
-    settlement_id: Mapped[int | None] = mapped_column(
+    settlement_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("settlements.id", ondelete="SET NULL"), nullable=True, index=True
     )
     created_by_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 
-    shares: Mapped[list["ExpenseShare"]] = relationship(
+    shares: Mapped[List["ExpenseShare"]] = relationship(
         back_populates="expense", cascade="all, delete-orphan", lazy="selectin"
     )
-    settlement: Mapped["Settlement | None"] = relationship(back_populates="expenses")
+    settlement: Mapped[Optional["Settlement"]] = relationship(back_populates="expenses")
 
     @property
     def is_settled(self) -> bool:
@@ -164,21 +167,83 @@ class Notification(Base):
     actor_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     event_type: Mapped[str] = mapped_column(String(30))
     summary: Mapped[str] = mapped_column(Text)
-    expense_id: Mapped[int | None] = mapped_column(
+    expense_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("expenses.id", ondelete="SET NULL"), nullable=True
     )
-    settlement_id: Mapped[int | None] = mapped_column(
+    settlement_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("settlements.id", ondelete="CASCADE"), nullable=True
     )
     is_read: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
-# 本機預設連 docker-compose 的 PostgreSQL；部署時用環境變數指到雲端資料庫
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://postgres@127.0.0.1:5432/housemate")
-engine = create_engine(DATABASE_URL)
+def _load_env_file(path: Path) -> None:
+    """不依賴額外套件讀取 .env / .env.local，且不覆蓋既有環境變數。"""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            os.environ.setdefault(key, val)
+
+
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_load_env_file(_ROOT_DIR / ".env")
+_load_env_file(_ROOT_DIR / ".env.local")
+
+
+def _normalize_pg_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
+def _is_pooled_neon_url(url: str) -> bool:
+    return "-pooler." in (urlparse(url).hostname or "")
+
+
+def _same_database(url_a: str, url_b: str) -> bool:
+    pa, pb = urlparse(url_a), urlparse(url_b)
+    ha = (pa.hostname or "").replace("-pooler.", ".")
+    hb = (pb.hostname or "").replace("-pooler.", ".")
+    return bool(ha) and ha == hb and pa.path == pb.path
+
+
+# 本機預設連 docker-compose 的 PostgreSQL；部署時由 DATABASE_URL（與選用的 DATABASE_URL_UNPOOLED）指向雲端
+DATABASE_URL = _normalize_pg_url(
+    os.getenv("DATABASE_URL", "postgresql+psycopg://postgres@127.0.0.1:5432/housemate")
+)
+_raw_unpooled = os.getenv("DATABASE_URL_UNPOOLED")
+if _raw_unpooled and _same_database(DATABASE_URL, _raw_unpooled):
+    DATABASE_URL_UNPOOLED = _normalize_pg_url(_raw_unpooled)
+else:
+    DATABASE_URL_UNPOOLED = DATABASE_URL
+
+_pooled_connect_args = {"prepare_threshold": None} if _is_pooled_neon_url(DATABASE_URL) else {}
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=300,
+    connect_args=_pooled_connect_args,
+)
+migration_engine = (
+    engine
+    if DATABASE_URL_UNPOOLED == DATABASE_URL
+    else create_engine(DATABASE_URL_UNPOOLED, pool_pre_ping=True, pool_recycle=300)
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
 
 
 def init_db() -> None:
-    Base.metadata.create_all(engine)
+    Base.metadata.create_all(migration_engine)
