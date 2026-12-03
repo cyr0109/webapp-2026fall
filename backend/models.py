@@ -7,9 +7,11 @@ from typing import List, Optional
 from urllib.parse import urlparse
 
 from sqlalchemy import (
-    Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine,
+    CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, String, Text,
+    UniqueConstraint, create_engine, event, inspect, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+from sqlalchemy.dialects.postgresql import ARRAY
 
 
 def now() -> datetime:
@@ -62,6 +64,8 @@ class Member(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     status: Mapped[str] = mapped_column(String(20), default="active")
     joined_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    # 最近一次被移出的時間（不帶時區的 UTC）。只有之後才產生的邀請連結能讓他重新加入。
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     group: Mapped["Group"] = relationship(back_populates="members")
     user: Mapped["User"] = relationship(back_populates="memberships")
@@ -108,6 +112,7 @@ class SettlementTransfer(Base):
     from_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     to_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
     amount: Mapped[int] = mapped_column(Integer)
+    due_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     # 結算只算出「該付」；收款人確認收到才算真的付了
     paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
@@ -125,6 +130,7 @@ class Expense(Base):
     amount: Mapped[int] = mapped_column(Integer)
     description: Mapped[str] = mapped_column(String(200))
     spent_on: Mapped[date] = mapped_column(Date)
+    due_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     settlement_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("settlements.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -160,6 +166,17 @@ class Notification(Base):
     """站內通知。summary 存下當時的文字快照，來源被刪掉也還讀得懂。"""
 
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index(
+            "uq_notification_due_reminder",
+            "recipient_member_id", "expense_id", "reminder_due_on", unique=True,
+        ),
+        Index("uq_notification_transfer_reminder", "transfer_id", unique=True),
+        Index(
+            "uq_notification_garbage_uncovered",
+            "recipient_member_id", "garbage_schedule_id", unique=True,
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     group_id: Mapped[int] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), index=True)
@@ -173,8 +190,52 @@ class Notification(Base):
     settlement_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("settlements.id", ondelete="CASCADE"), nullable=True
     )
+    transfer_id: Mapped[int | None] = mapped_column(
+        ForeignKey("settlement_transfers.id", ondelete="CASCADE"), nullable=True
+    )
+    # 沒有任何室友趕得上的垃圾車班；車班刪除時通知一併刪除。
+    garbage_schedule_id: Mapped[int | None] = mapped_column(
+        ForeignKey("garbage_schedules.id", ondelete="CASCADE"), nullable=True
+    )
     is_read: Mapped[bool] = mapped_column(default=False)
+    reminder_due_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class Availability(Base):
+    __tablename__ = "availabilities"
+    __table_args__ = (CheckConstraint("starts_at < ends_at", name="availability_time_order"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), index=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class GarbageSchedule(Base):
+    __tablename__ = "garbage_schedules"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), index=True)
+    arrives_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    location: Mapped[str] = mapped_column(String(200))
+
+
+class Chore(Base):
+    __tablename__ = "chores"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
+    assigned_member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
+    garbage_schedule_id: Mapped[int | None] = mapped_column(
+        ForeignKey("garbage_schedules.id", ondelete="SET NULL"), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rotation_member_ids: Mapped[list[int] | None] = mapped_column(ARRAY(Integer), nullable=True)
 
 
 def _load_env_file(path: Path) -> None:
@@ -245,5 +306,89 @@ migration_engine = (
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
 
 
+def install_inbox_trigger(conn) -> None:
+    conn.execute(text("""
+        CREATE OR REPLACE FUNCTION housemate_inbox_changed() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                PERFORM pg_notify('housemate_inbox',
+                    json_build_array(TG_TABLE_SCHEMA, OLD.group_id, OLD.recipient_member_id)::text);
+                RETURN OLD;
+            END IF;
+            PERFORM pg_notify('housemate_inbox',
+                json_build_array(TG_TABLE_SCHEMA, NEW.group_id, NEW.recipient_member_id)::text);
+            RETURN NEW;
+        END;
+        $$
+    """))
+    conn.execute(text("""
+        CREATE OR REPLACE TRIGGER housemate_inbox_changed
+        AFTER INSERT OR UPDATE OF is_read OR DELETE ON notifications
+        FOR EACH ROW EXECUTE FUNCTION housemate_inbox_changed()
+    """))
+
+
+@event.listens_for(Notification.__table__, "after_create")
+def install_inbox_trigger_on_create(table, connection, **kwargs) -> None:
+    # seed.py recreates the table even if the API is already running.
+    install_inbox_trigger(connection)
+
+
+def lock_schema(conn) -> None:
+    conn.execute(text("SELECT pg_advisory_xact_lock(36417301)"))
+
+
 def init_db() -> None:
-    Base.metadata.create_all(migration_engine)
+    with migration_engine.begin() as conn:
+        # Serialize startup schema upgrades when multiple workers start together.
+        lock_schema(conn)
+        Base.metadata.create_all(conn)
+        conn.execute(text("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS due_on DATE"))
+        conn.execute(text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS reminder_due_on DATE"))
+        if "due_on" not in {column["name"] for column in inspect(conn).get_columns("settlement_transfers")}:
+            conn.execute(text("ALTER TABLE settlement_transfers ADD COLUMN due_on DATE"))
+            conn.execute(text("""
+                UPDATE settlement_transfers AS transfer
+                SET due_on = (
+                    SELECT MIN(expense.due_on)
+                    FROM expenses AS expense
+                    JOIN expense_shares AS share ON share.expense_id = expense.id
+                    WHERE expense.settlement_id = transfer.settlement_id
+                      AND expense.payer_member_id = transfer.to_member_id
+                      AND share.member_id = transfer.from_member_id
+                      AND share.amount > 0
+                )
+            """))
+        conn.execute(text("""
+            ALTER TABLE notifications ADD COLUMN IF NOT EXISTS transfer_id INTEGER
+                REFERENCES settlement_transfers (id) ON DELETE CASCADE
+        """))
+        conn.execute(text("ALTER TABLE chores ADD COLUMN IF NOT EXISTS rotation_member_ids INTEGER[]"))
+        conn.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_due_reminder
+            ON notifications (recipient_member_id, expense_id, reminder_due_on)
+        """))
+        conn.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_transfer_reminder
+            ON notifications (transfer_id)
+        """))
+        if "removed_at" not in {column["name"] for column in inspect(conn).get_columns("members")}:
+            conn.execute(text("ALTER TABLE members ADD COLUMN removed_at TIMESTAMP"))
+            # 舊資料不知道何時移出，視為現在移出：既有的連結都不能再用，之後新產生的才行。
+            conn.execute(text("""
+                UPDATE members SET removed_at = (now() AT TIME ZONE 'UTC') WHERE status = 'removed'
+            """))
+        conn.execute(text("""
+            ALTER TABLE notifications ADD COLUMN IF NOT EXISTS garbage_schedule_id INTEGER
+                REFERENCES garbage_schedules (id) ON DELETE CASCADE
+        """))
+        conn.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_garbage_uncovered
+            ON notifications (recipient_member_id, garbage_schedule_id)
+        """))
+        install_inbox_trigger(conn)
+
+
+if __name__ == "__main__":
+    init_db()
