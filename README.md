@@ -26,9 +26,9 @@ API 文件在 [127.0.0.1:8080/api/docs](http://127.0.0.1:8080/api/docs)。
 前端由 Nginx 提供，`/api/` 會轉送到 FastAPI，包含站內通知的 SSE 串流。
 
 尚無帳號的資料庫會自動載入下方的示範資料。有帳號時會跳過，既有資料仍保存在
-`pgdata` 資料卷。啟動時若不想載入示範資料，可在專案根目錄的 `.env` 設定
-`HOUSEMATE_SEED_DEMO=0`。可用 `HOUSEMATE_WEB_PORT` 或 `HOUSEMATE_DB_PORT` 更改主機埠，
-預設分別為 8080 和 5432。
+`pgdata` 資料卷。要調整設定時，先 `cp .env.example .env` 再修改專案根目錄的 `.env`：
+`HOUSEMATE_SEED_DEMO=0` 不載入示範資料，`HOUSEMATE_WEB_PORT`、`HOUSEMATE_DB_PORT`
+更改主機埠（預設 8080 和 5432）。各變數的說明見下方〈環境變數〉。
 
 ```bash
 docker compose ps
@@ -122,8 +122,48 @@ npm run dev
 ```bash
 cd backend
 .venv/bin/python split.py      # 分帳與欠款計算
-.venv/bin/python test_api.py   # 註冊 → 記帳 → 欠款 → 結算 → 取消結算 → 確認收款（用 housemate_test 資料庫）
+.venv/bin/python test_api.py   # 完整 API 流程與權限（用 housemate_test 資料庫）
 ```
+
+`test_api.py` 涵蓋記帳、結算、復原與確認收款，以及 MS3 的復原權限、到期提醒、空檔配對、
+無人車班通知與承接、每週輪值、移出成員與邀請連結。每次執行會先清空 `housemate_test` 再重建。
+
+### 雲端資料庫回歸
+
+同一份 `test_api.py` 可改連 Neon 雲端 PostgreSQL，確認只改連線字串就能在雲端運作。
+
+1. 在 Neon 建立 `housemate_test` 資料庫，再 `cp backend/.env.neon.example backend/.env.neon`，
+   依檔案內的說明填入**直連**連線字串（網址不能有 `-pooler`）。
+2. 在 `backend` 執行：
+
+```bash
+TEST_DATABASE_URL="$(grep '^TEST_DATABASE_URL=' .env.neon | cut -d= -f2-)" .venv/bin/python test_api.py
+```
+
+> **Windows PowerShell**：
+>
+> ```powershell
+> $env:TEST_DATABASE_URL = ((Select-String '^TEST_DATABASE_URL=' .env.neon).Line -split '=', 2)[1]
+> .venv\Scripts\python test_api.py
+> ```
+
+連線字串含 `&`，所以不能用 `source .env.neon` 直接載入。測試會清空該資料庫，只能指向
+`housemate_test`。從台灣連到新加坡區域，完整跑一次約需 2–3 分鐘。
+
+## 環境變數
+
+範本：專案根目錄的 `.env.example`（Docker Compose 用）與 `backend/.env.neon.example`
+（雲端資料庫用）。複製後的 `.env`、`.env.neon` 含密碼或個人設定，已被 `.gitignore` 排除。
+
+| 變數                     | 用在                   | 預設                                                      | 說明                                                   |
+| ------------------------ | ---------------------- | --------------------------------------------------------- | ------------------------------------------------------ |
+| `DATABASE_URL`         | 後端                   | `postgresql+psycopg://postgres@127.0.0.1:5432/housemate` | 應用程式資料庫。雲端要用直連端點，SSE 需要 `LISTEN`   |
+| `SECRET_KEY`           | 後端                   | 開發用預設值                                              | JWT 簽章密鑰，對外部署一定要設定                       |
+| `TEST_DATABASE_URL`    | `test_api.py`        | `.../housemate_test`（本機）                             | 測試用資料庫，執行時會被清空                           |
+| `HOUSEMATE_SEED_DEMO`  | Compose 後端容器       | `1`                                                     | 空資料庫首次啟動時是否載入示範資料                     |
+| `HOUSEMATE_WEB_PORT`   | Compose                | `8080`                                                  | 網站對主機開放的埠                                     |
+| `HOUSEMATE_DB_PORT`    | Compose                | `5432`                                                  | PostgreSQL 對主機開放的埠                              |
+| `HOUSEMATE_API_TARGET` | Vite 開發伺服器        | `http://127.0.0.1:8001`                                 | 前端 `/api` 代理的目標                                 |
 
 ## 檔案
 
@@ -134,12 +174,19 @@ cd backend
 | `backend/auth.py`              | 密碼雜湊 (bcrypt) 與 JWT                   |
 | `backend/main.py`              | API 路由                                   |
 | `backend/household.py`         | 空檔、垃圾車時間、家務 API                 |
-| `backend/notifications.py`     | 站內通知、繳款提醒、標記已讀               |
+| `backend/notifications.py`     | 站內通知、繳款提醒、無人車班通知、標記已讀 |
+| `backend/inbox_stream.py`      | PostgreSQL `LISTEN` → SSE，推送群組變更    |
+| `backend/group_access.py`      | 成員、管理員、啟用狀態的權限檢查           |
+| `backend/seed.py`              | 示範資料                                   |
 | `frontend/src/api.js`          | 呼叫後端的包裝                             |
-| `frontend/src/GroupLayout.jsx` | 三個畫面共用的外框，資料在這裡載一次       |
-| `frontend/src/Ledger.jsx`      | 帳本：結餘 + 未結項目                      |
+| `frontend/src/GroupLayout.jsx` | 群組五個分頁共用的外框，資料在這裡載一次   |
+| `frontend/src/useGroupInbox.js`| 訂閱 SSE，收到變更時重新載入               |
+| `frontend/src/Ledger.jsx`      | 帳本：快到期與待付款 + 結餘 + 未結項目     |
 | `frontend/src/History.jsx`     | 結算紀錄（含每次涵蓋的項目）               |
 | `frontend/src/Members.jsx`     | 成員管理、產生邀請連結                     |
+| `frontend/src/Household.jsx`   | 空檔、垃圾車時間、家務與輪值               |
+| `frontend/src/Notifications.jsx`| 站內通知列表                              |
+| `frontend/src/ConfirmDialog.jsx`| 刪除、移出等操作的確認對話框              |
 | `frontend/src/Join.jsx`        | 開啟邀請連結後加入群組                     |
 
 ## 畫面
@@ -147,10 +194,10 @@ cd backend
 | 網址                     | 內容                                                 |
 | ------------------------ | ---------------------------------------------------- |
 | `/`                    | 群組列表                                             |
-| `/g/:id`               | 帳本：結餘、未結項目、結算                           |
+| `/g/:id`               | 帳本：快到期與待付款、結餘、未結項目、結算           |
 | `/g/:id/history`       | 結算紀錄：誰付誰多少、涵蓋哪些項目、復原             |
 | `/g/:id/members`       | 成員：停用／啟用、移出群組、產生邀請連結             |
-| `/g/:id/household`     | 登記空檔、查看垃圾車時段及可到場成員、指派及完成家務 |
+| `/g/:id/household`     | 登記空檔、垃圾車時段配對、無人車班承接、指派及完成家務 |
 | `/g/:id/notifications` | 查看站內通知及標記已讀                               |
 | `/join/:token`         | 開啟邀請連結，登入後自動加入群組（7 天有效）         |
 
@@ -162,10 +209,14 @@ cd backend
 - 支出 `settlement_id` 有值 = **已結**，鎖定不可改不可刪。要改先取消該次結算。
 - 停用成員：不能再被選入新支出，但既有未結欠款照算。
 - 只有結算發起人或管理員可復原結算，已有任何一筆確認收款時不可復原。
-- 管理員（開群組的人）可移出成員及維護垃圾車時間。
+- 管理員（開群組的人）可移出成員及維護垃圾車時間。任何成員都能停用或重新啟用其他成員，
+  但讓已移出的人回到群組只限管理員。被移出的人要用移出**之後**產生的邀請連結才能回來。
 - 空檔、垃圾車及家務以台北時間顯示。垃圾車抵達時間落在空檔的起點或區間內才會配對，結束時間不算。
+- 未到站且沒有任何啟用成員有空的垃圾車會標紅「待協調」，並通知每位啟用成員一次。
+  可補登空檔後指派，或按「我可以倒垃圾」承接；有人負責後通知收回，取消承接會再通知。
 - 家務可設定至少兩人的每週輪值。完成當次後，系統會依序建立下一次家務，略過停用成員與已錯過的週次。可從待完成的家務調整輪值或關閉輪值。
 - 支出可選填繳款期限。開啟群組時，系統從到期前一天起提醒應付款的人。未結支出依個人分攤額提醒，不含墊付人自己的份額。
+- 帳本最上方「快到期與待付款」列出今天、明天到期及已逾期的個人分攤，以及自己尚未付款的轉帳。
 - 結算後改提醒尚未確認收款的轉帳。轉帳取該付款人欠該收款人的相關支出中最早的期限，提醒金額以相抵後的轉帳額為準。每筆轉帳只提醒一次，確認收款後保留舊通知。
 - 群組頁開啟時會透過 SSE 更新通知列表、未讀數、帳本與結算紀錄，收到新通知會顯示提示。頁面以台北日期跨日時也會重新檢查到期提醒。
 
