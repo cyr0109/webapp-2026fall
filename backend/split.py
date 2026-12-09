@@ -1,9 +1,10 @@
 """分帳與欠款計算。金額一律為整數（台幣元）。"""
 
 from collections import defaultdict
+from typing import Dict, List, Set, Tuple
 
 
-def equal_shares(amount: int, member_ids: list[int], payer_id: int) -> dict[int, int]:
+def equal_shares(amount: int, member_ids: List[int], payer_id: int) -> Dict[int, int]:
     """把 amount 平分給 member_ids，除不盡的餘數由付款人吸收。
 
     付款人不在分攤名單內時（例如我付錢買室友要的東西），餘數給名單第一人。
@@ -20,7 +21,7 @@ def equal_shares(amount: int, member_ids: list[int], payer_id: int) -> dict[int,
     return shares
 
 
-def validate_shares(amount: int, shares: dict[int, int]) -> None:
+def validate_shares(amount: int, shares: Dict[int, int]) -> None:
     """自訂分攤額的檢查：不可為負、加總必須等於總額。"""
     if not shares:
         raise ValueError("至少要有一個分攤對象")
@@ -31,21 +32,21 @@ def validate_shares(amount: int, shares: dict[int, int]) -> None:
         raise ValueError(f"分攤額加總 {total} 不等於總額 {amount}")
 
 
-def pairwise_debts(expenses: list[dict]) -> dict[tuple[int, int], int]:
+def pairwise_debts(expenses: List[dict]) -> Dict[Tuple[int, int], int]:
     """算出「誰欠誰多少」。
 
     expenses 每筆是 {"payer_id": int, "shares": {member_id: amount}}。
     回傳 {(欠的人, 被欠的人): 金額}，只留正數，雙向已相抵。
     """
-    raw: dict[tuple[int, int], int] = defaultdict(int)
+    raw: Dict[Tuple[int, int], int] = defaultdict(int)
     for e in expenses:
         payer = e["payer_id"]
         for member_id, amt in e["shares"].items():
             if member_id != payer and amt:
                 raw[(member_id, payer)] += amt
 
-    netted: dict[tuple[int, int], int] = {}
-    done: set[tuple[int, int]] = set()
+    netted: Dict[Tuple[int, int], int] = {}
+    done: Set[Tuple[int, int]] = set()
     for debtor, creditor in raw:
         if (debtor, creditor) in done:
             continue

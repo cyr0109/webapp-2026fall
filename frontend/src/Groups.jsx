@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "./api";
+import LineBindingCard from "./LineBindingCard";
 
 export default function Groups() {
   const navigate = useNavigate();
@@ -67,6 +68,8 @@ export default function Groups() {
 
         {error && <p className="notice">{error}</p>}
       </div>
+
+      <LineBindingCard />
     </main>
   );
 }
